@@ -14,6 +14,7 @@ const (
 	BrushAirbrush                   // 喷枪：无硬边，低流量，压感控流量
 	BrushWatercolor                 // 水彩：湿边，边缘颗粒
 	BrushFineliner                  // 针管笔：恒定宽度，硬边
+	BrushTone                       // 网点：点阵半调，按 45° 网屏排点
 	BrushCount
 )
 
@@ -84,6 +85,12 @@ var brushPresets = []BrushPreset{
 		Hardness: 1.0, Flow: 1.0, Spacing: 0.05,
 		MinSize: 1.0, SizeGamma: 1.0,
 		TipScale: 0.7,
+	},
+	{
+		Kind: BrushTone, Name: "网点", Short: "网点",
+		Hardness: 1.0, Flow: 1.0, Spacing: 0.5,
+		MinSize: 0.15, SizeGamma: 1.0,
+		TipScale: 1.0,
 	},
 }
 

@@ -1,6 +1,10 @@
 package ui
 
-import "sketchshot/internal/core"
+import (
+	"math"
+
+	"sketchshot/internal/core"
+)
 
 // 工具条图标全部用矢量几何绘制，不依赖图标字体或位图资源。
 
@@ -102,6 +106,34 @@ func drawToolIcon(im *core.Image, tool core.Tool, cx, cy, size float64, c core.C
 		im.StrokeSegment(core.Pt{cx + 3.8*u, cy + 5.2*u}, core.Pt{cx - 3.8*u, cy + 5.2*u}, lw, c)
 		im.StrokeSegment(core.Pt{cx - 3.8*u, cy + 5.2*u}, core.Pt{cx - 6.2*u, cy - 3.0*u}, lw, c)
 		im.FillCircle(cx+7.6*u, cy+4.2*u, 2.2*u, core.RGBA(c.R, c.G, c.B, 200))
+
+	case core.ToolLiquify:
+		// 液化：三条被推弯的横线
+		for i := -1; i <= 1; i++ {
+			y := cy + float64(i)*4.2*u
+			pts := []core.Pt{}
+			for k := 0; k <= 8; k++ {
+				t := float64(k) / 8
+				pts = append(pts, core.Pt{
+					X: cx - 7.4*u + t*14.8*u,
+					Y: y - 2.6*u*math.Sin(math.Pi*t),
+				})
+			}
+			im.StrokePolyline(pts, lw, c)
+		}
+
+	case core.ToolTone:
+		// 网点：45° 排布的 2×2 实心点
+		pitch := 4.4 * u
+		for gy := -1; gy <= 1; gy += 2 {
+			for gx := -1; gx <= 1; gx += 2 {
+				ox := float64(gx) * pitch / 2
+				oy := float64(gy) * pitch / 2
+				px := cx + ox*0.7071068 - oy*0.7071068
+				py := cy + ox*0.7071068 + oy*0.7071068
+				im.FillCircle(px, py, 2.1*u, c)
+			}
+		}
 
 	case core.ToolMosaic:
 		cell := 4.4 * u

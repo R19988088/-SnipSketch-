@@ -253,6 +253,43 @@ func (s *Stroke) effectiveRadius(r float64) float64 {
 
 // stampAt 在给定中心盖一个圆章。
 func (s *Stroke) stampAt(cx, cy, r, flow float64) Rect {
+	if s.Preset.Kind == BrushTone {
+		return s.stampTone(cx, cy, r, flow)
+	}
+	return s.stampDisc(cx, cy, r, flow)
+}
+
+// stampTone 是网点笔的盖章：在半径 r 内按 45° 网屏排一串实心小点。
+func (s *Stroke) stampTone(cx, cy, r, flow float64) Rect {
+	if !isFinite(cx) || !isFinite(cy) || !isFinite(r) || !isFinite(flow) {
+		return Rect{}
+	}
+	if r < 1 {
+		return Rect{}
+	}
+	pitch := maxF(2.0, r*0.55)
+	dotR := maxF(0.8, r*0.26)
+	const c45, s45 = 0.7071068, 0.7071068
+	n := int(r/pitch) + 1
+	var dirty Rect
+	for j := -n; j <= n; j++ {
+		for i := -n; i <= n; i++ {
+			ox := float64(i) * pitch
+			oy := float64(j) * pitch
+			px := cx + ox*c45 - oy*s45
+			py := cy + ox*s45 + oy*c45
+			ddx := px - cx
+			ddy := py - cy
+			if ddx*ddx+ddy*ddy > r*r {
+				continue
+			}
+			dirty = unionRect(dirty, s.stampDisc(px, py, dotR, flow))
+		}
+	}
+	return dirty
+}
+
+func (s *Stroke) stampDisc(cx, cy, r, flow float64) Rect {
 	if !isFinite(cx) || !isFinite(cy) || !isFinite(r) || !isFinite(flow) {
 		return Rect{}
 	}

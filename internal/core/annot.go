@@ -21,12 +21,14 @@ const (
 	ToolNumber
 	ToolEraser
 	ToolBucket
+	ToolLiquify
+	ToolTone
 	toolCount
 )
 
 func (t Tool) IsBrush() bool {
 	switch t {
-	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
+	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner, ToolTone:
 		return true
 	}
 	return false
@@ -44,6 +46,8 @@ func (t Tool) BrushKind() BrushKind {
 		return BrushWatercolor
 	case ToolFineliner:
 		return BrushFineliner
+	case ToolTone:
+		return BrushTone
 	default:
 		return BrushInk
 	}
@@ -93,6 +97,10 @@ func (t Tool) Name() string {
 		return "橡皮"
 	case ToolBucket:
 		return "填充"
+	case ToolLiquify:
+		return "液化"
+	case ToolTone:
+		return "网点"
 	}
 	return "?"
 }
@@ -131,14 +139,17 @@ func (t Tool) Shortcut() byte {
 		return 'X'
 	case ToolBucket:
 		return 'G'
+	case ToolLiquify:
+		return 'L'
+	case ToolTone:
+		return 'H'
 	}
 	return 0
 }
 
-// 工具条上的排列顺序，对齐 picSSS 的画布工具排：移动 / 橡皮 / 画笔 / 铅笔 / 喷枪 / 填充 / 水滴 / 马赛克。
-// 其余工具保留枚举与快捷键，暂不放进工具条。
+// 工具条上的排列顺序，对齐 picSSS 的画布工具：画笔 / 橡皮 / 填充 / 液化 / 网点 + 截图需要的移动与马赛克。
 var ToolOrder = []Tool{
-	ToolSelect, ToolEraser, ToolPen, ToolPencil, ToolAirbrush, ToolBucket, ToolWatercolor, ToolMosaic,
+	ToolSelect, ToolEraser, ToolPen, ToolBucket, ToolLiquify, ToolTone, ToolMosaic,
 }
 
 // Item 是一条标注。
@@ -207,7 +218,7 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 		layer.StrokeEllipse(toFRect(r), maxF(1, it.Width), it.Color)
 	case ToolArrow:
 		drawArrow(layer, it.Start, it.End, maxF(1, it.Width), it.Color)
-	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
+	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner, ToolTone:
 		RenderStrokeItem(layer, it)
 	case ToolHighlight:
 		r := rectFrom(it.Start, it.End)
@@ -220,6 +231,8 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 		drawMosaic(layer, src, it)
 	case ToolBucket:
 		it.Box = BucketFill(layer, int(it.Start.X), int(it.Start.Y), it.Color, 0.06)
+	case ToolLiquify:
+		it.Box = LiquifyReplay(layer, it)
 	case ToolText:
 		drawText(layer, it, txt)
 	case ToolNumber:
@@ -234,6 +247,8 @@ func ItemBounds(it *Item, txt TextRenderer) Rect {
 		return normalizeRect(it.Start, it.End).Expand(int(it.Width) + 4)
 	case ToolBucket:
 		return it.Box.Expand(1)
+	case ToolLiquify:
+		return it.Box.Expand(2)
 	case ToolArrow:
 		return normalizeRect(it.Start, it.End).Expand(int(it.Width*4) + 10)
 	case ToolNumber:
