@@ -118,6 +118,16 @@ func SelfTest(outDir string) error {
 		return err
 	}
 
+	// 再导出一张展开"直径"滑块面板的覆盖层，验证 popup 形态
+	a.Toolbar.Popup = ui.PopupWidth
+	a.UpdateToolbar()
+	popup := core.NewImage(im.W, im.H)
+	a.Render(popup)
+	p3 := filepath.Join(outDir, "selftest-popup.png")
+	if err := saveCoreImage(p3, popup); err != nil {
+		return err
+	}
+
 	// 压感曲线抽样，输出到控制台供核对
 	fmt.Println("压感曲线 (p → 直径比)：")
 	for _, p := range []float64{0, 0.1, 0.2, 0.3, 0.5, 0.7, 0.85, 1} {
@@ -125,6 +135,7 @@ func SelfTest(outDir string) error {
 	}
 	fmt.Println("已生成:", p1)
 	fmt.Println("已生成:", p2)
+	fmt.Println("已生成:", p3)
 	return nil
 }
 

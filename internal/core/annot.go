@@ -168,6 +168,8 @@ type Item struct {
 	Opacity float64
 	// Box 记录填充这类"没有几何范围"的图元实际改动区域。
 	Box Rect
+	// ToneScale 是网点笔的网屏周期（0.1..8），默认 1。
+	ToneScale float64
 }
 
 // Alpha 返回 Item 的合成 alpha：未设置 Opacity（0）时按不透明处理。
@@ -219,7 +221,11 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
 		RenderStrokeItem(layer, it)
 	case ToolTone:
-		it.Box = ToneApply(layer, it.Points, it.Widths, DefaultToneProfile(), it.Color)
+		prof := DefaultToneProfile()
+		if it.ToneScale > 0 {
+			prof.Scale = it.ToneScale
+		}
+		it.Box = ToneApply(layer, it.Points, it.Widths, prof, it.Color)
 	case ToolHighlight:
 		r := rectFrom(it.Start, it.End)
 		if r.W < 1 || r.H < 1 {

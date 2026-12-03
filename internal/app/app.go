@@ -51,6 +51,9 @@ type App struct {
 	Color    core.Color
 	Width    float64
 	Opacity  float64
+	// ToneScale 是网点大小（0.1..8）；LiqHardness 是液化硬度（0..1）。
+	ToneScale   float64
+	LiqHardness float64
 	Pressure bool
 	PS       core.PressureSettings
 	// PenSource 是当前压感链路，显示在 HUD 和笔尖旁，方便确认走的 WinTab 还是 Windows Ink。
@@ -61,10 +64,13 @@ type App struct {
 	curItem    *core.Item
 	widthDrag  bool
 	opacityDrag bool
-	pressDrag  bool
+	popupDrag   int // 0 无；ui.PopupWidth/Opacity/Detail 表示正在拖哪个弹出滑块
+	pressDrag   bool
 	// 液化期间的快照与位移场：一次拖动一套，收笔即释放。
 	liquifySnap  *core.Image
 	liquifyField *core.LiquifyField
+	// popupBox 记录上次画出的滑块面板区域，收起/移动时用来涂回背景。
+	popupBox core.Rect
 
 	TextR  core.TextRenderer
 	TextIn TextInput
@@ -134,6 +140,8 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 		Color:       core.Palette[0],
 		Width:       defaultWidth(),
 		Opacity:     defaultOpacity(),
+		ToneScale:   defaultToneScale(),
+		LiqHardness: defaultLiqHardness(),
 		Pressure:    true,
 		PS:          core.DefaultPressureSettings(),
 		NumberN:     1,
@@ -164,6 +172,10 @@ func (a *App) View() ui.ViewState {
 		Color:        a.Color,
 		Width:        a.Width,
 		Opacity:      a.Opacity,
+		ScreenW:      float64(a.Screen.W),
+		ScreenH:      float64(a.Screen.H),
+		ToneScale:    a.ToneScale,
+		LiqHardness:  a.LiqHardness,
 		Pressure:     a.Pressure,
 		CanUndo:      len(a.Items) > 0,
 		CanRedo:      len(a.Redo) > 0,
@@ -231,6 +243,20 @@ func (a *App) PointerDown(p core.Pt, pressure float64, isPen bool) {
 		return
 	}
 
+	// 弹出的滑块面板优先于画布：点面板内拖滑块，点面板外收起并继续正常操作
+	if a.ShowToolbar && a.Toolbar.Popup != ui.PopupNone {
+		if a.Toolbar.PopupContains(int(p.X), int(p.Y)) {
+			a.popupDrag = a.Toolbar.Popup
+			a.applyPopupValue()
+			return
+		}
+		if !a.Toolbar.Inside(int(p.X), int(p.Y)) {
+			a.Toolbar.Popup = ui.PopupNone
+			a.popupDrag = 0
+			a.toolbarChanged()
+		}
+	}
+
 	if a.ShowToolbar && a.Toolbar.Inside(int(p.X), int(p.Y)) {
 		a.clickToolbar(a.Toolbar.At(int(p.X), int(p.Y)), p)
 		return
@@ -271,6 +297,10 @@ func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
 		nb := normalizeRect(a.DragFrom, a.DragTo).Expand(int(80 * a.Scale()))
 		a.Invalidate(old)
 		a.Invalidate(nb)
+		return
+	}
+	if a.popupDrag != 0 {
+		a.applyPopupValue()
 		return
 	}
 	if a.widthDrag {
@@ -326,6 +356,12 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 	defer done()
 	a.Cursor = p
 	a.invalidateCursor()
+	if a.popupDrag != 0 {
+		a.popupDrag = 0
+		a.saveWidth()
+		a.saveOpacity()
+		return
+	}
 	if a.opacityDrag {
 		a.opacityDrag = false
 		a.saveOpacity()
@@ -409,10 +445,18 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 	}
 }
 
-// toolbarChanged 在笔宽变化时只重建工具条缓存，避免整页重排开销。
+// toolbarChanged 在参数变化时重建工具条缓存，并把展开的滑块面板一起刷新。
 func (a *App) toolbarChanged() {
 	a.tbDirty = true
 	a.Invalidate(a.progRect())
+	if !a.popupBox.Empty() {
+		a.Invalidate(a.popupBox)
+	}
+	a.UpdateToolbar()
+	a.popupBox = a.Toolbar.PopupRect()
+	if !a.popupBox.Empty() {
+		a.Invalidate(a.popupBox)
+	}
 }
 
 func (a *App) toLocal(p core.Pt) core.Pt {
@@ -555,9 +599,10 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			Color:   a.Color,
 			Width:   a.Width,
 			Opacity: a.Opacity,
-			Points:  []core.Pt{loc},
-			Widths:  []float64{a.Width},
-			Box:     core.ToneApplySegment(a.Layer, loc, loc, a.Width/2, a.Width/2, core.DefaultToneProfile(), a.Color),
+			Points:    []core.Pt{loc},
+			Widths:    []float64{a.Width},
+			ToneScale: a.ToneScale,
+			Box:       core.ToneApplySegment(a.Layer, loc, loc, a.Width/2, a.Width/2, a.toneProfile(), a.Color),
 		}
 		a.Invalidate(a.curItem.Box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 		a.dragBox = a.curItem.Box
@@ -626,7 +671,7 @@ func (a *App) updateLiquify(p core.Pt) {
 	if dx*dx+dy*dy < 0.25 {
 		return
 	}
-	hard := a.Width * 0.5 * 0.35
+	hard := a.Width * 0.5 * a.LiqHardness
 	box := a.liquifyField.Step(a.liquifySnap, a.Layer, loc.X, loc.Y, a.Width/2, hard, dx, dy, 1, 0)
 	if !box.Empty() {
 		a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
@@ -635,6 +680,15 @@ func (a *App) updateLiquify(p core.Pt) {
 	}
 	a.curItem.Points = append(a.curItem.Points, loc)
 	a.curItem.End = loc
+}
+
+// toneProfile 返回当前网点参数：密度/角度固定，缩放跟随滑块。
+func (a *App) toneProfile() core.ToneProfile {
+	p := core.DefaultToneProfile()
+	if a.ToneScale > 0 {
+		p.Scale = a.ToneScale
+	}
+	return p
 }
 
 // updateTone 处理网点拖动：只对新增段应用网屏，保持与重放同序。
@@ -652,7 +706,7 @@ func (a *App) updateTone(p core.Pt) {
 	a.curItem.Points = append(a.curItem.Points, loc)
 	a.curItem.Widths = append(a.curItem.Widths, a.Width)
 	a.curItem.End = loc
-	box := core.ToneApplySegment(a.Layer, prev, loc, a.Width/2, a.Width/2, core.DefaultToneProfile(), a.Color)
+	box := core.ToneApplySegment(a.Layer, prev, loc, a.Width/2, a.Width/2, a.toneProfile(), a.Color)
 	if !box.Empty() {
 		a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 		a.dragBox = unionBox(a.dragBox, box)
@@ -660,8 +714,7 @@ func (a *App) updateTone(p core.Pt) {
 	}
 }
 
-func unionBox(a, b core.Rect) core.Rect {
-	if a.Empty() {
+func unionBox(a, b core.Rect) core.Rect {	if a.Empty() {
 		return b
 	}
 	if b.Empty() {
@@ -782,17 +835,64 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 	case ui.HitPressure:
 		a.Pressure = !a.Pressure
 	case ui.HitWidth:
-		a.widthDrag = true
-		a.Width = a.widthFromX(float64(h.Rect.X), float64(h.Rect.W))
-		a.saveWidth()
+		a.togglePopup(ui.PopupWidth)
 	case ui.HitOpacity:
-		a.opacityDrag = true
-		a.Opacity = a.opacityFromX(float64(h.Rect.X), float64(h.Rect.W))
-		a.saveOpacity()
+		a.togglePopup(ui.PopupOpacity)
+	case ui.HitDetail:
+		a.togglePopup(ui.PopupDetail)
+	case ui.HitPopup:
+		// 在弹出面板内按下，立即按位置取值并进入拖动
+		a.popupDrag = a.Toolbar.Popup
+		a.applyPopupValue()
+		return
 	case ui.HitPalette:
 		a.SetMessage("色板：点击第二行圆点切换颜色")
 	}
-	a.UpdateToolbar()
+	a.toolbarChanged()
+}
+
+// togglePopup 弹出/收起参数滑块；同一按钮再点一次收起。
+func (a *App) togglePopup(kind int) {
+	if a.Toolbar.Popup == kind {
+		a.Toolbar.Popup = ui.PopupNone
+	} else {
+		a.Toolbar.Popup = kind
+	}
+	// 换展开项时旧的按下状态要清掉，避免拖错滑块
+	a.popupDrag = 0
+	// 收起或切换时，旧面板区域要涂回背景
+	if !a.popupBox.Empty() {
+		a.Invalidate(a.popupBox)
+		a.popupBox = core.Rect{}
+	}
+}
+
+// applyPopupValue 按光标位置换算当前弹出滑块的取值。
+func (a *App) applyPopupValue() {
+	row := a.Toolbar.PopupSlider()
+	if row.W <= 0 {
+		return
+	}
+	frac := clampF((a.Cursor.X-float64(row.X))/float64(row.W), 0, 1)
+	changed := true
+	switch a.Toolbar.Popup {
+	case ui.PopupWidth:
+		a.Width = 1 + frac*63
+	case ui.PopupOpacity:
+		a.Opacity = 0.05 + frac*0.95
+	case ui.PopupDetail:
+		if a.Tool == core.ToolTone {
+			// 0.1..8 对应网屏周期的缩放倍率
+			a.ToneScale = 0.1 + frac*7.9
+		} else {
+			a.LiqHardness = frac
+		}
+	default:
+		changed = false
+	}
+	if changed {
+		a.toolbarChanged()
+	}
 }
 
 // widthFromX 把滑块横向位置映射到 1..64 px（对齐 picSSS 的直径范围）。

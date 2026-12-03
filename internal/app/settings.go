@@ -10,8 +10,10 @@ import (
 )
 
 type userSettings struct {
-	Width   float64 `json:"width"`
-	Opacity float64 `json:"opacity"`
+	Width       float64 `json:"width"`
+	Opacity     float64 `json:"opacity"`
+	ToneScale   float64 `json:"toneScale"`
+	LiqHardness float64 `json:"liqHardness"`
 }
 
 const (
@@ -61,8 +63,29 @@ func (a *App) saveWidth() { a.saveSettings() }
 // saveOpacity 记住当前不透明度。
 func (a *App) saveOpacity() { a.saveSettings() }
 
+// defaultToneScale 恢复网点大小。
+func defaultToneScale() float64 {
+	if v := loadSettings().ToneScale; v >= 0.1 && v <= 8 {
+		return v
+	}
+	return 1
+}
+
+// defaultLiqHardness 恢复液化硬度。
+func defaultLiqHardness() float64 {
+	if v := loadSettings().LiqHardness; v >= 0 && v <= 1 {
+		return v
+	}
+	return 0.35
+}
+
 func (a *App) saveSettings() {
-	body, err := json.Marshal(userSettings{Width: a.Width, Opacity: a.Opacity})
+	body, err := json.Marshal(userSettings{
+		Width:       a.Width,
+		Opacity:     a.Opacity,
+		ToneScale:   a.ToneScale,
+		LiqHardness: a.LiqHardness,
+	})
 	if err != nil {
 		return
 	}
