@@ -6,10 +6,11 @@ import (
 	"sketchshot/internal/core"
 )
 
-// 工具条对齐 picSSS：8 个工具 + 撤销/重做 + 保存/取消 + 完成，第二行 7 色 + 直径 + 不透明度。
-func TestToolbarMatchesPicSSSToolsAndFits(t *testing.T) {
-	tb := Toolbar{Theme: DarkTheme()}
-	st := ViewState{DPI: 1, Opacity: 1}
+// 工具条照 picSSS 画图模式：移动/画笔/网点(内联 大小 密度)/填充/液化/橡皮，
+// 网点选中时后面跟六个网样，最后是清空与保存。
+func TestToolbarMatchesPicSSSBoardAndFits(t *testing.T) {
+	tb := Toolbar{Theme: PicSSSTheme()}
+	st := ViewState{DPI: 1, Opacity: 1, Width: 12, ToneScale: 1, ToneDensity: 60, TonePattern: 2}
 	tb.Layout(0, 0, st)
 
 	seen := map[core.Tool]bool{}
@@ -26,17 +27,24 @@ func TestToolbarMatchesPicSSSToolsAndFits(t *testing.T) {
 			t.Fatalf("工具条缺少 %s", tool.Name())
 		}
 	}
-	if !hasKind(tb, HitWidth) {
-		t.Fatal("缺少直径滑块")
+	if !hasKind(tb, HitClear) || !hasKind(tb, HitSave) {
+		t.Fatal("缺少清空或保存按钮")
 	}
-	if !hasKind(tb, HitOpacity) {
-		t.Fatal("缺少不透明度滑块")
+	if len(tb.patterns) != 0 {
+		t.Fatalf("非网点工具不该有网样，实际 %d 个", len(tb.patterns))
 	}
-	if hasKind(tb, HitPin) || hasKind(tb, HitPalette) || hasKind(tb, HitPressure) {
-		t.Fatal("仍残留 picSSS 之外的多余控件")
+	if hasKind(tb, HitPin) || hasKind(tb, HitPalette) || hasKind(tb, HitPressure) ||
+		hasKind(tb, HitWidth) || hasKind(tb, HitOpacity) {
+		t.Fatal("残留参考图之外的控件")
+	}
+
+	st.Tool = core.ToolTone
+	tb.Layout(0, 0, st)
+	if len(tb.patterns) != 6 {
+		t.Fatalf("网点选中时网样 %d 个，期望 6", len(tb.patterns))
 	}
 	t.Logf("buttons=%d panel=%dx%d", len(tb.Buttons), tb.Bounds.W, tb.Bounds.H)
-	if tb.Bounds.W > 1600 {
+	if tb.Bounds.W > 1200 {
 		t.Fatalf("面板过宽 %d", tb.Bounds.W)
 	}
 }

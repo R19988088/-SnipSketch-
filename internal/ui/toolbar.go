@@ -15,6 +15,7 @@ const (
 	HitSave
 	HitPin
 	HitCancel
+	HitClear
 	HitDone
 	HitPressure
 	HitWidth
@@ -161,16 +162,13 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 			toolsW += gap
 		}
 	}
-	actionW := 4*btn + 3*gap
-	doneW := 62 * s
-	colorsW := float64(len(core.Palette))*sw + float64(len(core.Palette)-1)*swg
+	actionW := 2*btn + gap
 	patternW := 0.0
 	if st.Tool == core.ToolTone {
 		patternW = 6*sw + 5*swg + grp
 	}
-	slidersW := 2*btn + gap
 
-	contentW := toolsW + patternW + grp + actionW + grp + doneW + grp + colorsW + grp + slidersW
+	contentW := toolsW + patternW + grp + actionW
 	panelW := int(contentW + pad*2)
 	panelH := int(btn + pad*2)
 
@@ -207,37 +205,18 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	} else {
 		cx += grp - gap
 	}
-	for _, h := range []HitKind{HitUndo, HitRedo, HitSave, HitCancel} {
+	// 参考图的收尾：橡皮（✕ 笔）之后的清空与保存
+	for _, h := range []HitKind{HitClear, HitSave} {
 		t.Buttons = append(t.Buttons, Button{
 			Rect: core.Rect{int(cx), int(cy), int(btn), int(btn)},
 			Hit:  Hit{Kind: h},
 		})
 		cx += btn + gap
 	}
-	cx += grp - gap + 2
 
-	t.Buttons = append(t.Buttons, Button{
-		Rect: core.Rect{int(cx), int(cy), int(doneW), int(btn)},
-		Hit:  Hit{Kind: HitDone},
-	})
-	cx += doneW + grp
-
-	// 色板：与工具按钮同样垂直居中，选中色用 3px 深色描边（picSSS 的写法）
-	for _, c := range core.Palette {
-		t.Buttons = append(t.Buttons, Button{
-			Rect: core.Rect{int(cx), int(sy), int(sw), int(sw)},
-			Hit:  Hit{Kind: HitColor, Color: c},
-		})
-		cx += sw + swg
-	}
-	cx += grp - swg
-
-	// 两个弹出控件：直径 / 画笔不透明度
-	t.widthRow = core.Rect{int(cx), int(cy), int(btn), int(btn)}
-	t.Buttons = append(t.Buttons, Button{Rect: t.widthRow, Hit: Hit{Kind: HitWidth}})
-	cx += btn + gap
-	t.opacityRow = core.Rect{int(cx), int(cy), int(btn), int(btn)}
-	t.Buttons = append(t.Buttons, Button{Rect: t.opacityRow, Hit: Hit{Kind: HitOpacity}})
+	// 画笔的直径面板贴画笔按钮；不透明度保持旧入口（无独立按钮）
+	t.widthRow = t.paramAnchor
+	t.opacityRow = core.Rect{}
 
 	// 弹出面板位置：贴在被点按钮下方，按屏幕宽度钳制
 	t.popupRect = core.Rect{}
@@ -555,7 +534,7 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 			im.StrokeCircle(cx, cy, half+1.5*s, 1.5*s, core.RGBA(255, 255, 255, 150))
 		}
 
-	case HitUndo, HitRedo, HitCopy, HitPin, HitSave, HitCancel:
+	case HitUndo, HitRedo, HitCopy, HitPin, HitSave, HitCancel, HitClear:
 		enabled := true
 		switch b.Hit.Kind {
 		case HitUndo:

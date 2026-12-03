@@ -228,6 +228,17 @@ func drawActionIcon(im *core.Image, kind HitKind, cx, cy, size float64, c core.C
 	case HitPin:
 		im.FillCircle(cx, cy - 3.2*u, 4.4*u, core.RGBA(c.R, c.G, c.B, 150))
 		im.StrokeSegment(core.Pt{cx, cy + 1.0*u}, core.Pt{cx, cy + 7.0*u}, lw, c)
+	case HitClear:
+		// 垃圾桶：桶身 + 盖子 + 提手
+		im.StrokeSegment(core.Pt{cx - 5.6*u, cy - 4.6*u}, core.Pt{cx + 5.6*u, cy - 4.6*u}, lw, c)
+		im.StrokeSegment(core.Pt{cx - 2.2*u, cy - 7.0*u}, core.Pt{cx + 2.2*u, cy - 7.0*u}, lw, c)
+		im.StrokePolyline([]core.Pt{
+			{cx - 4.6 * u, cy - 3.0 * u},
+			{cx - 3.4 * u, cy + 7.0 * u},
+			{cx + 3.4 * u, cy + 7.0 * u},
+			{cx + 4.6 * u, cy - 3.0 * u},
+		}, lw, c)
+		im.StrokeSegment(core.Pt{cx, cy - 1.0*u}, core.Pt{cx, cy + 4.8*u}, lw*0.8, c)
 	case HitCancel:
 		im.StrokeSegment(core.Pt{cx - 5.6*u, cy - 5.6*u}, core.Pt{cx + 5.6*u, cy + 5.6*u}, lw*1.2, c)
 		im.StrokeSegment(core.Pt{cx + 5.6*u, cy - 5.6*u}, core.Pt{cx - 5.6*u, cy + 5.6*u}, lw*1.2, c)

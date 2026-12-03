@@ -147,7 +147,7 @@ func (t Tool) Shortcut() byte {
 
 // 工具条上的排列顺序，对齐 picSSS 的画布工具：画笔 / 橡皮 / 填充 / 液化 / 网点 + 截图需要的移动与马赛克。
 var ToolOrder = []Tool{
-	ToolSelect, ToolEraser, ToolPen, ToolPencil, ToolTone, ToolBucket, ToolLiquify, ToolMosaic,
+	ToolSelect, ToolPen, ToolTone, ToolBucket, ToolLiquify, ToolEraser,
 }
 
 // Item 是一条标注。

@@ -857,6 +857,19 @@ func (a *App) validCurItem() bool {
 	return true
 }
 
+// ClearAnnotation 清空整个标注层（工具条上的垃圾桶）。
+func (a *App) ClearAnnotation() {
+	a.Items = nil
+	a.Redo = nil
+	a.curItem = nil
+	if a.Layer != nil {
+		a.Layer = core.NewImage(a.Layer.W, a.Layer.H)
+	}
+	a.Invalidate(a.Sel)
+	a.toolbarChanged()
+}
+
+// numberSize 序号字号：跟随画笔直径。
 func (a *App) numberSize() float64 { return 14 + a.Width*0.8 }
 func (a *App) textSize() float64   { return 14 + a.Width*1.1 }
 
@@ -902,6 +915,8 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 		if a.OnCopy != nil {
 			a.OnCopy(a.Export())
 		}
+	case ui.HitClear:
+		a.ClearAnnotation()
 	case ui.HitSave:
 		if a.OnSave != nil {
 			a.OnSave(a.Export())
