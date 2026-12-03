@@ -166,11 +166,11 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	colorsW := float64(len(core.Palette))*sw + float64(len(core.Palette)-1)*swg
 	patternW := 0.0
 	if st.Tool == core.ToolTone {
-		patternW = grp + 6*sw + 5*swg
+		patternW = 6*sw + 5*swg + grp
 	}
 	slidersW := 2*btn + gap
 
-	contentW := toolsW + grp + actionW + grp + doneW + grp + colorsW + patternW + grp + slidersW
+	contentW := toolsW + patternW + grp + actionW + grp + doneW + grp + colorsW + grp + slidersW
 	panelW := int(contentW + pad*2)
 	panelH := int(btn + pad*2)
 
@@ -191,7 +191,22 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 			cx += gap
 		}
 	}
-	cx += grp - gap
+
+	// 网点选中时，六个网屏图样紧跟在工具后面（picSSS 的排法）
+	t.patterns = t.patterns[:0]
+	sy := cy + (btn-sw)/2
+	if st.Tool == core.ToolTone {
+		cx += grp - gap
+		for i := 0; i < 6; i++ {
+			r := core.Rect{int(cx), int(sy), int(sw), int(sw)}
+			t.patterns = append(t.patterns, r)
+			t.Buttons = append(t.Buttons, Button{Rect: r, Hit: Hit{Kind: HitPattern, Row: i}})
+			cx += sw + swg
+		}
+		cx += grp - swg
+	} else {
+		cx += grp - gap
+	}
 	for _, h := range []HitKind{HitUndo, HitRedo, HitSave, HitCancel} {
 		t.Buttons = append(t.Buttons, Button{
 			Rect: core.Rect{int(cx), int(cy), int(btn), int(btn)},
@@ -208,7 +223,6 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	cx += doneW + grp
 
 	// 色板：与工具按钮同样垂直居中，选中色用 3px 深色描边（picSSS 的写法）
-	sy := cy + (btn-sw)/2
 	for _, c := range core.Palette {
 		t.Buttons = append(t.Buttons, Button{
 			Rect: core.Rect{int(cx), int(sy), int(sw), int(sw)},
@@ -217,18 +231,6 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 		cx += sw + swg
 	}
 	cx += grp - swg
-
-	// 网点选中时，六个网屏图样直接排在工具条上（对应 picSSS 的六个预设）
-	t.patterns = t.patterns[:0]
-	if st.Tool == core.ToolTone {
-		for i := 0; i < 6; i++ {
-			r := core.Rect{int(cx), int(sy), int(sw), int(sw)}
-			t.patterns = append(t.patterns, r)
-			t.Buttons = append(t.Buttons, Button{Rect: r, Hit: Hit{Kind: HitPattern, Row: i}})
-			cx += sw + swg
-		}
-		cx += grp - swg
-	}
 
 	// 两个弹出控件：直径 / 画笔不透明度
 	t.widthRow = core.Rect{int(cx), int(cy), int(btn), int(btn)}
