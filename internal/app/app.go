@@ -51,6 +51,9 @@ type App struct {
 	Color    core.Color
 	Width    float64
 	Opacity  float64
+	// ToolbarOnSeparateWindow 为 true 时工具条由独立窗口显示，
+	// 主覆盖层不再合成它；这样投影交给系统 DWM 画。
+	ToolbarOnSeparateWindow bool
 	// ToneScale 是网点大小（0.1..8）；LiqHardness 是液化硬度（0..1）。
 	ToneScale   float64
 	LiqHardness float64
@@ -97,6 +100,8 @@ type App struct {
 	Program *core.Image
 	progX   int
 	progY   int
+	// ProgVersion 每次工具条位图重建时递增，独立窗口据此判断是否需要重新上传。
+	ProgVersion int
 	tbDirty bool
 	dirty   core.Rect
 
@@ -105,9 +110,6 @@ type App struct {
 	magBox   core.Rect
 	cursorBox core.Rect
 	hudBox   core.Rect
-	shadow   *core.Image // 工具条投影缓存（尺寸不变时复用）
-	shadowW  int
-	shadowH  int
 }
 
 // TraceEnter / TraceLog 由 Windows 后端注入（--trace 时打开），未注入时为零开销。
@@ -1088,16 +1090,22 @@ func (a *App) SetMessage(msg string) {
 	a.Message = msg
 }
 
-func (a *App) progRect() core.Rect {
+// programBox 返回工具条连同弹出滑块的包围盒。
+// 工具条在 Windows 上是独立窗口，投影由系统画，所以这里不留自绘阴影边距。
+func (a *App) programBox() core.Rect {
 	b := a.Toolbar.Bounds
 	if b.Empty() {
 		return core.Rect{}
 	}
-	m := int(26 * a.Scale())
-	return core.Rect{X: b.X - m, Y: b.Y - m, W: b.W + 2*m, H: b.H + 2*m}
+	if p := a.Toolbar.PopupRect(); !p.Empty() {
+		b = b.Union(p)
+	}
+	return b
 }
 
-// buildProgram 把整条工具条（含阴影）烤进离屏小图，状态变化时才重建。
+func (a *App) progRect() core.Rect { return a.programBox() }
+
+// buildProgram 把工具条（含展开的滑块面板）烤进离屏小图，状态变化时才重建。
 func (a *App) buildProgram() {
 	a.tbDirty = false
 	b := a.Toolbar.Bounds
@@ -1105,31 +1113,32 @@ func (a *App) buildProgram() {
 		a.Program = nil
 		return
 	}
-	m := int(26 * a.Scale())
-	a.Program = core.NewImage(b.W+2*m, b.H+2*m)
-	if sh := a.ensureShadow(b.W, b.H, m); sh != nil {
-		a.Program.CopyFrom(sh, sh.Bounds(), 0, 0)
-	}
-	// 按缓存原点重新布局一次，让按钮/色板坐标也落在小图里
-	a.Toolbar.Layout(m, m, a.View())
+	box := a.programBox()
+	a.Program = core.NewImage(box.W, box.H)
+	// 按缓存原点布局，让按钮、色板、弹出面板都落在小图里
+	lx, ly := b.X-box.X, b.Y-box.Y
+	a.Toolbar.Layout(lx, ly, a.View())
 	a.Toolbar.SkipShadow = true
 	a.Toolbar.Draw(a.Program, a.View(), a.Hover, a.TextR)
 	a.Toolbar.SkipShadow = false
 	a.Toolbar.Layout(b.X, b.Y, a.View())
-	a.progX, a.progY = b.X-m, b.Y-m
+	a.progX, a.progY = box.X, box.Y
+	a.ProgVersion++
 }
 
-// ensureShadow 只在工具条尺寸变化时重算投影，宽度拖动时直接复用。
-func (a *App) ensureShadow(w, h, margin int) *core.Image {
-	if a.shadow != nil && a.shadowW == w && a.shadowH == h {
-		return a.shadow
+// ProgramImage 返回烤好的工具条位图（透明背景），供独立窗口上传。
+func (a *App) ProgramImage() *core.Image { return a.Program }
+
+// ToolbarBox 返回工具条整体包围盒与两块面板在屏幕上的矩形，
+// 供独立窗口摆位置、设圆角区域。没有选中区域时返回空。
+func (a *App) ToolbarBox() (box, panel, popup core.Rect) {
+	if !a.ShowToolbar || a.Toolbar.Bounds.Empty() {
+		return core.Rect{}, core.Rect{}, core.Rect{}
 	}
-	im := core.NewImage(w+2*margin, h+2*margin)
-	s := a.Scale()
-	im.DropShadow(core.FRect{X: float64(margin), Y: float64(margin), W: float64(w), H: float64(h)},
-		a.Toolbar.Theme.PanelRadius*s, a.Toolbar.Theme.PanelShadow*s, 150)
-	a.shadow, a.shadowW, a.shadowH = im, w, h
-	return im
+	box = a.programBox()
+	panel = a.Toolbar.Bounds
+	popup = a.Toolbar.PopupRect()
+	return
 }
 
 // Commit 只重绘脏区，返回本次真正更新过的矩形，供窗口做局部 BitBlt。
@@ -1175,7 +1184,7 @@ func (a *App) Commit() core.Rect {
 		a.drawSizeLabel(r, sr)
 	}
 
-	if a.ShowToolbar && a.Program != nil {
+	if a.ShowToolbar && a.Program != nil && !a.ToolbarOnSeparateWindow {
 		a.blendProgram(r)
 	}
 

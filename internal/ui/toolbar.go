@@ -226,10 +226,7 @@ func (t *Toolbar) Draw(im *core.Image, st ViewState, hovered Hit, txt core.TextR
 	}
 	r := core.FRect{float64(t.Bounds.X), float64(t.Bounds.Y), float64(t.Bounds.W), float64(t.Bounds.H)}
 
-	// 投影 + 面板 + 顶部高光
-	if !t.SkipShadow {
-		im.DropShadow(r, th.PanelRadius*s, th.PanelShadow*s, 60)
-	}
+	// 投影不在这里画：Windows 端工具条是独立窗口，由系统 DWM 画小阴影
 	im.FillRoundRectF(r, th.PanelRadius*s, th.PanelFill)
 	// 玻璃高光：只在主题给了非零值时画（picSSS 浅色主题没有这层）
 	if th.GlassTint.A > 0 {
@@ -255,7 +252,6 @@ func (t *Toolbar) drawPopup(im *core.Image, st ViewState, txt core.TextRenderer)
 		s = 1
 	}
 	r := core.FRect{float64(t.popupRect.X), float64(t.popupRect.Y), float64(t.popupRect.W), float64(t.popupRect.H)}
-	im.DropShadow(r, 14*s, 8*s, 55)
 	im.FillRoundRectF(r, 14*s, th.PanelFill)
 	im.StrokeRoundRectF(r, 14*s, s, th.PanelStroke)
 

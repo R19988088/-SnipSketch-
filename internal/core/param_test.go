@@ -34,6 +34,26 @@ func TestToneScaleChangesOutput(t *testing.T) {
 	}
 }
 
+// TestToneFollowsInkColor 确认网点用当前笔色落墨，而不是固定黑/白。
+func TestToneFollowsInkColor(t *testing.T) {
+	im := NewImage(80, 80)
+	ToneApply(im, []Pt{{X: 10, Y: 40}, {X: 70, Y: 40}}, []float64{14, 14}, DefaultToneProfile(), RGB(239, 68, 68))
+
+	hit := false
+	for y := 0; y < 80 && !hit; y++ {
+		for x := 0; x < 80; x++ {
+			c := im.At(x, y)
+			if c.A > 120 && c.R > 200 && c.G < 120 && c.B < 120 {
+				hit = true
+				break
+			}
+		}
+	}
+	if !hit {
+		t.Fatalf("网点没有跟随红色笔色")
+	}
+}
+
 // TestLiqHardnessChangesOutput 确认液化 hardness 真的改变位移场分布：
 // 硬边范围越大，半径内侧的位移越接近中心位移。
 func TestLiqHardnessChangesOutput(t *testing.T) {

@@ -19,7 +19,6 @@ const (
 	wmAppPaint = 0x8001 // WM_APP + 1：Run 启动时自绘一次，兜底系统不发 WM_PAINT 的情况
 	wmSetFocus = 0x0007
 	wmSetCursor     = 0x0020
-	wmEraseBkgnd    = 0x0014
 	wmActivate       = 0x0006
 	wmClose          = 0x0010
 	gwlpUserData     = -21
@@ -44,6 +43,9 @@ type Window struct {
 	backDC uintptr
 	backBmp uintptr
 	oldBmp uintptr
+
+	// tbWin 是工具条的独立顶层窗口，投影由系统画（CS_DROPSHADOW）。
+	tbWin *toolbarWindow
 
 	text *GdiText
 
@@ -94,11 +96,20 @@ func NewWindow() (*Window, error) {
 	}
 	vw, vh := im.W, im.H
 
+	// 单例：上一次没退干净的覆盖窗口会挡住整个桌面，启动时先把它关掉，避免叠加
+	if old, _, _ := pFindWindowW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(className)))); old != 0 {
+		tracef("closing stale overlay %v", old)
+		pPostMessageW.Call(old, wmClose, 0, 0)
+		time.Sleep(500 * time.Millisecond)
+	}
+
 	w := &Window{
 		vx: vx, vy: vy, vw: vw, vh: vh, dpi: dpi,
 		app:  app.New(im, vx, vy, dpi),
 		text: NewGdiText(dpi),
 	}
+	// 工具条走独立窗口，主覆盖层不再合成它，投影交给系统
+	w.app.ToolbarOnSeparateWindow = true
 	w.app.OnText = w.askText
 	w.app.TextR = w.text
 	w.app.OnCancel = func() { w.close() }
@@ -154,6 +165,14 @@ func NewWindow() (*Window, error) {
 	}
 	w.hwnd = hwnd
 	activeWindow = w
+	// 工具条窗口要挂在主窗口上方，等主窗口 hwnd 有了再建
+	if tb, err := newToolbarWindow(hwnd); err == nil {
+		w.tbWin = tb
+	} else {
+		// 建不出独立窗口时退回主覆盖层合成，功能不受影响
+		w.app.ToolbarOnSeparateWindow = false
+		tracef("toolbar window failed: %v", err)
+	}
 	tracef("stage hwnd ok")
 
 	// 指针消息：让鼠标也走 WM_POINTER，统一从 GetPointerPenInfo 拿压感。
@@ -279,6 +298,7 @@ func (w *Window) refresh() {
 		pKillTimer.Call(w.hwnd, 1)
 	}
 	if r.Empty() {
+		w.syncToolbar()
 		return
 	}
 	hdc, _, _ := pGetDC.Call(w.hwnd)
@@ -289,6 +309,17 @@ func (w *Window) refresh() {
 		tracef("SLOW blit %v %dx%d", d.Round(time.Microsecond), r.W, r.H)
 	}
 	w.lastPaint = time.Now()
+	w.syncToolbar()
+}
+
+// syncToolbar 把工具条位图与位置同步到独立窗口。
+// 工具条隐藏（未选区）时窗口一并隐藏，避免空窗口留在屏幕上。
+func (w *Window) syncToolbar() {
+	if w.tbWin == nil || w.app == nil {
+		return
+	}
+	box, panel, popup := w.app.ToolbarBox()
+	w.tbWin.set(box, panel, popup, w.app.ProgramImage(), w.app.ProgVersion, w.dpi)
 }
 
 // refreshMove 指针移动的刷新。笔每分钟可达 240 帧，全速提交会把 DWM 队列压满（表现为越画越卡），
@@ -323,9 +354,11 @@ func (w *Window) paint(hdc uintptr) {
 	r := w.app.Commit()
 	if !r.Empty() {
 		w.blit(hdc, r)
+		w.syncToolbar()
 		return
 	}
 	pBitBlt.Call(hdc, 0, 0, uintptr(w.vw), uintptr(w.vh), w.backDC, 0, 0, srcCopy)
+	w.syncToolbar()
 }
 
 // CloseNow 立即销毁窗口（诊断用，不等消息循环）。
@@ -343,6 +376,10 @@ func (w *Window) close() {
 		w.wtCtx = 0
 	}
 	mainClosed = true
+	if w.tbWin != nil {
+		w.tbWin.destroy()
+		w.tbWin = nil
+	}
 	pDestroyWindow.Call(w.hwnd)
 	if len(pinWindows) == 0 {
 		pPostQuitMessage.Call(0)

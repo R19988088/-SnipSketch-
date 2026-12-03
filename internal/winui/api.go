@@ -15,6 +15,7 @@ var (
 	pRegisterClassExW      = user32.NewProc("RegisterClassExW")
 	pUnregisterClassW      = user32.NewProc("UnregisterClassW")
 	pCreateWindowExW       = user32.NewProc("CreateWindowExW")
+	pFindWindowW          = user32.NewProc("FindWindowW")
 	pDestroyWindow         = user32.NewProc("DestroyWindow")
 	pDefWindowProcW        = user32.NewProc("DefWindowProcW")
 	pShowWindow            = user32.NewProc("ShowWindow")
@@ -74,12 +75,15 @@ var (
 	pGetWindowTextLengthW   = user32.NewProc("GetWindowTextLengthW")
 	pGetClientRect          = user32.NewProc("GetClientRect")
 	pCallWindowProcW        = user32.NewProc("CallWindowProcW")
+	pSetWindowRgn           = user32.NewProc("SetWindowRgn")
 
 	pCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
 	pCreateDCW          = gdi32.NewProc("CreateDCW")
 	pDeleteDC           = gdi32.NewProc("DeleteDC")
 	pCreateDIBSection   = gdi32.NewProc("CreateDIBSection")
 	pSelectObject       = gdi32.NewProc("SelectObject")
+	pCreateRoundRectRgn = gdi32.NewProc("CreateRoundRectRgn")
+	pCombineRgn         = gdi32.NewProc("CombineRgn")
 	pDeleteObject       = gdi32.NewProc("DeleteObject")
 	pBitBlt             = gdi32.NewProc("BitBlt")
 	pCreateFontW        = gdi32.NewProc("CreateFontW")
@@ -186,7 +190,10 @@ const (
 	penMaskTiltY    = 0x00000008
 
 	wmDestroy       = 0x0002
+	wmSize          = 0x0005
 	wmPaint         = 0x000F
+	wmEraseBkgnd    = 0x0014
+	wmNCHitTest     = 0x0084
 	wmKeyDown       = 0x0100
 	wmChar          = 0x0102
 	wmTimer         = 0x0113
@@ -197,7 +204,6 @@ const (
 	wmMouseWheel    = 0x020A
 	wmRButtonDown   = 0x0204
 	wmRButtonUp     = 0x0205
-	wmSize          = 0x0005
 
 	wmPointerUpdate = 0x0245
 	wmPointerDown   = 0x0246
@@ -211,13 +217,22 @@ const (
 	wsVScroll   = 0x00200000
 
 	wsExTopmost    = 0x00000008
+	wsExTransparent = 0x00000020
 	wsExToolWindow = 0x00000080
 	wsExAppWindow  = 0x00040000
 	wsExLayered    = 0x00080000
+	wsExNoActivate = 0x08000000
 
 	swShow     = 5
+	swShowNoActivate = 4
 	swHide     = 0
 	swRestore  = 9
+
+	// CS_DROPSHADOW：让窗口管理器（DWM）给这个顶层窗口画系统小投影。
+	csDropshadow = 0x00020000
+	// RGN_OR 用于把工具条与弹出面板两块圆角区域合并成一个窗口区域。
+	rgnOr         = 2
+	htTransparent = ^uintptr(0)
 
 	hwndTopmost = ^uintptr(0) // -1
 	hwndTop     = uintptr(0)
