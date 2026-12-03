@@ -62,10 +62,12 @@ type App struct {
 	LiqStrength float64
 	ToneDensity float64
 	ToneAngle   float64
-	// WindowOpacity 是整窗不透明度（1/0.8/0.6/0.4/0.2），对齐 picSSS。
-	WindowOpacity float64
-	// OnWindowOpacity 把新透明度转给窗口层（SetLayeredWindowAttributes）。
-	OnWindowOpacity func(float64)
+	// BucketTolerance 是油漆桶的颜色容差（0.01..0.5）。
+	BucketTolerance float64
+	// MosaicBlock 是马赛克块边长（px），与画笔直径互相独立。
+	MosaicBlock float64
+	// TonePattern 是网屏图样（1..6），与 core.TonePresets 对应。
+	TonePattern int
 	Pressure bool
 	PS       core.PressureSettings
 	// PenSource 是当前压感链路，显示在 HUD 和笔尖旁，方便确认走的 WinTab 还是 Windows Ink。
@@ -76,7 +78,7 @@ type App struct {
 	curItem    *core.Item
 	widthDrag  bool
 	opacityDrag bool
-	popupDrag   int // 0 无；ui.PopupWidth/Opacity/WindowOpacity/Liquify/Tone 表示正在操作哪个弹出面板
+	popupDrag   int // 0 无；ui.PopupWidth/Opacity/Params 表示正在操作哪个弹出面板
 	popupRow    int // 正在拖的行号（多行滑块面板）
 	pressDrag   bool
 	// 液化期间的快照与位移场：一次拖动一套，收笔即释放。
@@ -161,7 +163,9 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 		LiqStrength: defaultLiqStrength(),
 		ToneDensity: defaultToneDensity(),
 		ToneAngle:   defaultToneAngle(),
-		WindowOpacity: defaultWindowOpacity(),
+		BucketTolerance: defaultBucketTolerance(),
+		MosaicBlock:     defaultMosaicBlock(),
+		TonePattern:     defaultTonePattern(),
 		Pressure:    true,
 		PS:          core.DefaultPressureSettings(),
 		NumberN:     1,
@@ -194,12 +198,14 @@ func (a *App) View() ui.ViewState {
 		Opacity:      a.Opacity,
 		ScreenW:       float64(a.Screen.W),
 		ScreenH:       float64(a.Screen.H),
-		WindowOpacity: a.WindowOpacity,
 		LiqStrength:   a.LiqStrength,
 		LiqHardness:   a.LiqHardness,
 		ToneScale:     a.ToneScale,
 		ToneDensity:   a.ToneDensity,
 		ToneAngle:     a.ToneAngle,
+		BucketTolerance: a.BucketTolerance,
+		MosaicBlock:     a.MosaicBlock,
+		TonePattern:     a.TonePattern,
 		Pressure:      a.Pressure,
 		CanUndo:      len(a.Items) > 0,
 		CanRedo:      len(a.Redo) > 0,
@@ -601,12 +607,14 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		a.eraseAt(loc)
 	case core.ToolBucket:
 		a.Items = append(a.Items, core.Item{
-			Tool:    core.ToolBucket,
-			Start:   loc,
-			End:     loc,
-			Color:   a.Color,
-			Width:   a.Width,
-			Opacity: a.Opacity,
+			Tool:      core.ToolBucket,
+			Start:     loc,
+			End:       loc,
+			Color:     a.Color,
+			Width:     a.Width,
+			Opacity:   a.Opacity,
+			BucketTol: a.BucketTolerance,
+			BucketSet: true,
 		})
 		a.Redo = nil
 		it := &a.Items[len(a.Items)-1]
@@ -642,6 +650,7 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			ToneScale:   a.ToneScale,
 			ToneDensity: a.ToneDensity,
 			ToneAngle:   a.ToneAngle,
+			TonePattern: a.TonePattern,
 			ToneSet:     true,
 			Box:         core.ToneApplySegment(a.Layer, loc, loc, a.Width/2, a.Width/2, a.toneProfile(), a.Color),
 		}
@@ -654,6 +663,7 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			End:   loc,
 			Color: a.Color,
 			Width: a.Width,
+			Block: int(a.MosaicBlock + 0.5),
 		}
 		// 拖动前留一份标注层快照，之后只恢复被改动的小块
 		a.preDrag = a.Layer.Clone()
@@ -727,7 +737,7 @@ func (a *App) updateLiquify(p core.Pt) {
 	a.curItem.End = loc
 }
 
-// toneProfile 返回当前网点参数：密度/角度固定，缩放跟随滑块。
+// toneProfile 返回当前网点参数：图样与大小/密度跟随工具条，角度由预设决定。
 func (a *App) toneProfile() core.ToneProfile {
 	p := core.DefaultToneProfile()
 	if a.ToneScale > 0 {
@@ -735,6 +745,9 @@ func (a *App) toneProfile() core.ToneProfile {
 	}
 	p.Density = a.ToneDensity
 	p.Angle = a.ToneAngle
+	if a.TonePattern >= 1 && a.TonePattern <= len(core.TonePresets) {
+		p.Pattern = a.TonePattern
+	}
 	return p
 }
 
@@ -852,12 +865,31 @@ func (a *App) textSize() float64   { return 14 + a.Width*1.1 }
 func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 	TraceLog("clickToolbar kind=%d tool=%d popup=%d", h.Kind, h.Tool, a.Toolbar.Popup)
 	switch h.Kind {
+	case ui.HitPattern:
+		// 六个网屏预设：图样 + 该预设的密度/角度/缩放
+		if h.Row >= 0 && h.Row < len(core.TonePresets) {
+			p := core.TonePresets[h.Row]
+			a.TonePattern = p.Pattern
+			a.ToneDensity = p.Density
+			a.ToneAngle = p.Angle
+			a.ToneScale = p.Scale
+			a.saveSettings()
+			a.toolbarChanged()
+		}
+		return
 	case ui.HitTool:
+		wasSame := a.Tool == h.Tool
 		a.Tool = h.Tool
-		// 专属参数面板只属于液化/网点，切到别的工具要收起，否则锚点按钮不存在
-		if h.Tool != core.ToolLiquify && h.Tool != core.ToolTone {
-			if a.Toolbar.Popup == ui.PopupLiquify || a.Toolbar.Popup == ui.PopupTone {
-				a.Toolbar.Popup = ui.PopupNone
+		// 参数面板跟着工具走；切到没有专属参数的工具就收起来，避免留一个空面板
+		if a.Toolbar.Popup == ui.PopupParams && len(ui.ParamRows(a.View())) == 0 {
+			a.Toolbar.Popup = ui.PopupNone
+		}
+		// 再点一次当前工具按钮＝打开它的数值面板（画笔→直径，其余→专属参数）
+		if wasSame {
+			if len(ui.ParamRows(a.View())) > 0 {
+				a.togglePopup(ui.PopupParams)
+			} else {
+				a.togglePopup(ui.PopupWidth)
 			}
 		}
 	case ui.HitColor:
@@ -892,15 +924,10 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 		a.togglePopup(ui.PopupWidth)
 	case ui.HitOpacity:
 		a.togglePopup(ui.PopupOpacity)
-	case ui.HitWindowOpacity:
-		a.togglePopup(ui.PopupWindowOpacity)
 	case ui.HitToolParams:
-		// 只有液化/网点有专属参数入口
-		switch a.Tool {
-		case core.ToolLiquify:
-			a.togglePopup(ui.PopupLiquify)
-		case core.ToolTone:
-			a.togglePopup(ui.PopupTone)
+		// 面板内容随当前工具变；没有专属参数的工具点了不展开
+		if len(ui.ParamRows(a.View())) > 0 {
+			a.togglePopup(ui.PopupParams)
 		}
 	case ui.HitPopup:
 		// 在弹出面板内按下，立即按位置取值并进入拖动
@@ -936,65 +963,39 @@ func (a *App) applyPopupValue() {
 	if row.W <= 0 {
 		return
 	}
-	frac := clampF((a.Cursor.X-float64(row.X))/float64(row.W), 0, 1)
-	changed := true
-	switch a.Toolbar.Popup {
-	case ui.PopupWidth:
-		a.Width = 1 + frac*63
-	case ui.PopupOpacity:
-		a.Opacity = 0.05 + frac*0.95
-	case ui.PopupLiquify:
-		if a.popupRow == 0 {
-			// 强度 0.05..1：0 会让笔刷完全不动，下限留一点
-			a.LiqStrength = 0.05 + frac*0.95
-		} else {
-			a.LiqHardness = frac
-		}
-	case ui.PopupTone:
-		switch a.popupRow {
-		case 0:
-			a.ToneScale = 0.1 + frac*7.9
-		case 1:
-			a.ToneDensity = frac * 100
-		default:
-			a.ToneAngle = frac * 90
-		}
-	case ui.PopupWindowOpacity:
-		// 5 档列表：按光标落在第几行选值（与 picSSS 的预设菜单一致）
-		s := a.Scale()
-		rowH := 34 * s
-		idx := int((a.Cursor.Y - float64(row.Y) - 4*s) / rowH)
-		if idx < 0 {
-			idx = 0
-		}
-		if idx >= len(core.WindowOpacityPresets) {
-			idx = len(core.WindowOpacityPresets) - 1
-		}
-		a.setWindowOpacity(core.WindowOpacityPresets[idx])
-		changed = false // 列表点击不需要重建工具条滑块
-	default:
-		changed = false
+	rows := ui.ParamRows(a.View())
+	if a.Toolbar.Popup == ui.PopupWidth {
+		rows = []ui.ParamRow{{Min: 1, Max: 64, Key: ui.ParamWidth}}
+	} else if a.Toolbar.Popup == ui.PopupOpacity {
+		rows = []ui.ParamRow{{Min: 0.05, Max: 1, Key: ui.ParamOpacity}}
 	}
-	if changed {
-		a.toolbarChanged()
-	}
-}
-
-// setWindowOpacity 应用整窗透明度并通知窗口层。
-func (a *App) setWindowOpacity(v float64) {
-	if v <= 0 {
-		v = 0.2
-	}
-	if v > 1 {
-		v = 1
-	}
-	if a.WindowOpacity == v {
+	if a.popupRow < 0 || a.popupRow >= len(rows) {
 		return
 	}
-	a.WindowOpacity = v
-	a.saveSettings()
-	if a.OnWindowOpacity != nil {
-		a.OnWindowOpacity(v)
+	spec := rows[a.popupRow]
+	frac := clampF((a.Cursor.X-float64(row.X))/float64(row.W), 0, 1)
+	v := spec.Min + frac*(spec.Max-spec.Min)
+	switch spec.Key {
+	case ui.ParamWidth:
+		a.Width = v
+	case ui.ParamMosaicBlock:
+		a.MosaicBlock = v
+	case ui.ParamOpacity:
+		a.Opacity = v
+	case ui.ParamLiquifyStrength:
+		a.LiqStrength = v
+	case ui.ParamLiquifyHardness:
+		a.LiqHardness = v
+	case ui.ParamToneScale:
+		a.ToneScale = v
+	case ui.ParamToneDensity:
+		a.ToneDensity = v
+	case ui.ParamToneAngle:
+		a.ToneAngle = v
+	case ui.ParamBucketTolerance:
+		a.BucketTolerance = v
+	default:
+		return
 	}
 	a.toolbarChanged()
 }

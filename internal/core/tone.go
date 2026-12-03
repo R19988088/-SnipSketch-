@@ -11,11 +11,22 @@ type ToneProfile struct {
 	Angle   float64 // 0..180 度
 	Scale   float64 // 0.1..8，周期 = 12*scale
 	Jitter  float64 // 0..100
+	Pattern int     // 1..6，对应 picSSS 的六种网屏
+}
+
+// TonePresets 是工具条上六个网屏缩略图对应的参数，顺序与 picSSS 的 DEFAULT_TONE_PROFILES 一致。
+var TonePresets = []ToneProfile{
+	{Density: 25, Angle: 45, Scale: 1, Pattern: 1},
+	{Density: 60, Angle: 45, Scale: 1, Pattern: 2},
+	{Density: 45, Angle: 0, Scale: 1, Pattern: 3},
+	{Density: 35, Angle: 0, Scale: 1, Pattern: 4},
+	{Density: 35, Angle: 45, Scale: 1, Pattern: 5},
+	{Density: 35, Angle: 45, Scale: 1, Pattern: 6},
 }
 
 func DefaultToneProfile() ToneProfile {
 	// picSSS 的六种网屏里，60 密度对应"密点"，标注场景最实用。
-	return ToneProfile{Density: 60, Angle: 45, Scale: 1, Jitter: 0}
+	return ToneProfile{Density: 60, Angle: 45, Scale: 1, Jitter: 0, Pattern: 2}
 }
 
 func (p ToneProfile) clamped() ToneProfile {
@@ -158,6 +169,10 @@ func ToneApplySegment(layer *Image, a, b Pt, ra, rb float64, prof ToneProfile, i
 }
 
 func applyToneCover(layer *Image, box Rect, cov []float64, prof ToneProfile, ink Color) {
+	pat := prof.Pattern
+	if pat < 1 || pat > 6 {
+		pat = 1
+	}
 	inkA := float64(ink.A) / 255
 	for y := 0; y < box.H; y++ {
 		for x := 0; x < box.W; x++ {
@@ -165,7 +180,7 @@ func applyToneCover(layer *Image, box Rect, cov []float64, prof ToneProfile, ink
 			if c <= 0.01 {
 				continue
 			}
-			k := c * tonePattern(1, float64(box.X+x)+0.5, float64(box.Y+y)+0.5, prof) * inkA
+			k := c * tonePattern(pat, float64(box.X+x)+0.5, float64(box.Y+y)+0.5, prof) * inkA
 			if k <= 0.002 {
 				continue
 			}

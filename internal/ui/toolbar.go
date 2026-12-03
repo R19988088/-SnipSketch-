@@ -19,22 +19,46 @@ const (
 	HitPressure
 	HitWidth
 	HitOpacity
-	HitWindowOpacity
 	HitToolParams
+	HitPattern
 	HitPopup
 	HitPalette
 	HitBrand
 )
 
-// 弹出面板的内容：直径、画笔不透明度、窗口不透明度、液化参数、网点参数。
+// 弹出面板的内容：直径、画笔不透明度、当前工具参数。
 const (
 	PopupNone = iota
 	PopupWidth
 	PopupOpacity
-	PopupWindowOpacity
-	PopupLiquify
-	PopupTone
+	PopupParams
 )
+
+// ParamKey 标识面板某一行绑定到哪个参数，app 据此回写。
+type ParamKey int
+
+const (
+	ParamNone ParamKey = iota
+	ParamWidth
+	ParamOpacity
+	ParamLiquifyStrength
+	ParamLiquifyHardness
+	ParamToneScale
+	ParamToneDensity
+	ParamToneAngle
+	ParamBucketTolerance
+	ParamMosaicBlock
+)
+
+// ParamRow 是参数面板的一行：标签、当前值、范围、显示格式、回写键。
+type ParamRow struct {
+	Label  string
+	Value  float64
+	Min    float64
+	Max    float64
+	Format int
+	Key    ParamKey
+}
 
 // Hit 描述一次命中。
 type Hit struct {
@@ -66,22 +90,23 @@ type ViewState struct {
 	BrushName string
 	PenSource string
 	DPI       float64
-	// ScreenW/ScreenH 是屏幕逻辑尺寸，用于把弹出滑块钳制在屏幕内。
+	// ScreenW/ScreenH 是屏幕逻辑尺寸，用于把弹出面板钳制在屏幕内。
 	ScreenW float64
 	ScreenH float64
-	// WindowOpacity 是整窗透明度（1 / 0.8 / 0.6 / 0.4 / 0.2），对齐 picSSS 的预设菜单。
-	WindowOpacity float64
-	// LiqStrength / LiqHardness 是液化的强度与硬度，ToneScale / ToneDensity / ToneAngle 是网点参数。
+	// 液化、网点、填充的参数，参数面板按当前工具显示对应行。
 	LiqStrength float64
 	LiqHardness float64
 	ToneScale   float64
 	ToneDensity float64
 	ToneAngle   float64
+	BucketTolerance float64
+	// MosaicBlock 是马赛克的块边长（px），与画笔直径互相独立。
+	MosaicBlock float64
+	// TonePattern 是当前选中的网屏图样（1..6）。
+	TonePattern int
 }
 
-// Toolbar 是两行式浮动工具条，布局复刻 SnapClick：
-// 第一行 工具组 | 撤销/重做 | 复制 保存 贴图 取消 Done，
-// 第二行 颜色预设 + 调色盘 + 笔宽滑块 + 压感开关。
+// Toolbar 是单行浮动工具条：工具 | 撤销/复重 | 完成 | 色板 | 直径/不透明度/参数。
 type Toolbar struct {
 	Bounds  core.Rect
 	Buttons []Button
@@ -90,16 +115,18 @@ type Toolbar struct {
 	SkipShadow bool
 	widthRow core.Rect
 	opacityRow core.Rect
-	windowRow core.Rect
-	paramsRow core.Rect
+	patterns  []core.Rect
+	// paramAnchor 是当前工具按钮的矩形，参数面板贴着它弹出。
+	paramAnchor core.Rect
 	titleRow core.Rect
-	// Popup 是当前展开的弹出面板（PopupNone/Width/Opacity/WindowOpacity/Liquify/Tone）。
+	// Popup 是当前展开的弹出面板（PopupNone/Width/Opacity/Params）。
 	Popup     int
 	popupRect core.Rect
 	// popupS / popupRowH / popupPad 记录弹出面板的行高参数，命中按行号换算。
 	popupS    float64
 	popupRowH int
 	popupPad  int
+	popupRowsN int
 }
 
 // toolsPerRow 限定一行工具数量，保证 1366 宽屏也能放下。
@@ -108,6 +135,10 @@ const toolsPerRow = 13
 // Layout 计算工具条尺寸与按钮矩形。x,y 是工具条左上角（屏幕坐标）。
 // 对齐 picSSS 的单行 56px 工具条：工具 | 撤销/重做/保存/取消 | 完成 | 色板 | 三个弹出滑块。
 func (t *Toolbar) Layout(x, y int, st ViewState) {
+	// 当前工具没有专属参数时，参数面板不该存在
+	if t.Popup == PopupParams && len(popupRows(t.Popup, st)) == 0 {
+		t.Popup = PopupNone
+	}
 	th := t.Theme
 	s := st.DPI
 	if s <= 0 {
@@ -122,18 +153,24 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 
 	t.Buttons = t.Buttons[:0]
 
-	toolsW := float64(len(core.ToolOrder))*btn + float64(len(core.ToolOrder)-1)*gap
+	// 工具按钮的宽度按"图标 + 内联数值"算：画笔/铅笔带直径，网点带大小与密度
+	toolsW := 0.0
+	for i, tool := range core.ToolOrder {
+		toolsW += toolPillW(tool, s, btn)
+		if i > 0 {
+			toolsW += gap
+		}
+	}
 	actionW := 4*btn + 3*gap
 	doneW := 62 * s
 	colorsW := float64(len(core.Palette))*sw + float64(len(core.Palette)-1)*swg
-	slidersW := 3*btn + 2*gap
-	// 液化/网点才有"工具参数"入口，其他工具不显示，避免空按钮
-	hasParams := st.Tool == core.ToolLiquify || st.Tool == core.ToolTone
-	if hasParams {
-		slidersW += btn + gap
+	patternW := 0.0
+	if st.Tool == core.ToolTone {
+		patternW = grp + 6*sw + 5*swg
 	}
+	slidersW := 2*btn + gap
 
-	contentW := toolsW + grp + actionW + grp + doneW + grp + colorsW + grp + slidersW
+	contentW := toolsW + grp + actionW + grp + doneW + grp + colorsW + patternW + grp + slidersW
 	panelW := int(contentW + pad*2)
 	panelH := int(btn + pad*2)
 
@@ -142,12 +179,17 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	cx := float64(x) + pad
 	cy := float64(y) + pad
 
-	for _, tool := range core.ToolOrder {
-		t.Buttons = append(t.Buttons, Button{
-			Rect: core.Rect{int(cx), int(cy), int(btn), int(btn)},
-			Hit:  Hit{Kind: HitTool, Tool: tool},
-		})
-		cx += btn + gap
+	for i, tool := range core.ToolOrder {
+		w := toolPillW(tool, s, btn)
+		r := core.Rect{int(cx), int(cy), int(w), int(btn)}
+		t.Buttons = append(t.Buttons, Button{Rect: r, Hit: Hit{Kind: HitTool, Tool: tool}})
+		if tool == st.Tool {
+			t.paramAnchor = r
+		}
+		cx += w
+		if i < len(core.ToolOrder)-1 {
+			cx += gap
+		}
 	}
 	cx += grp - gap
 	for _, h := range []HitKind{HitUndo, HitRedo, HitSave, HitCancel} {
@@ -165,7 +207,7 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	})
 	cx += doneW + grp
 
-	// 色板与按钮同样垂直居中
+	// 色板：与工具按钮同样垂直居中，选中色用 3px 深色描边（picSSS 的写法）
 	sy := cy + (btn-sw)/2
 	for _, c := range core.Palette {
 		t.Buttons = append(t.Buttons, Button{
@@ -176,21 +218,24 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	}
 	cx += grp - swg
 
-	// 四个弹出控件：直径 / 画笔不透明度 / 窗口不透明度 / 当前工具参数
+	// 网点选中时，六个网屏图样直接排在工具条上（对应 picSSS 的六个预设）
+	t.patterns = t.patterns[:0]
+	if st.Tool == core.ToolTone {
+		for i := 0; i < 6; i++ {
+			r := core.Rect{int(cx), int(sy), int(sw), int(sw)}
+			t.patterns = append(t.patterns, r)
+			t.Buttons = append(t.Buttons, Button{Rect: r, Hit: Hit{Kind: HitPattern, Row: i}})
+			cx += sw + swg
+		}
+		cx += grp - swg
+	}
+
+	// 两个弹出控件：直径 / 画笔不透明度
 	t.widthRow = core.Rect{int(cx), int(cy), int(btn), int(btn)}
 	t.Buttons = append(t.Buttons, Button{Rect: t.widthRow, Hit: Hit{Kind: HitWidth}})
 	cx += btn + gap
 	t.opacityRow = core.Rect{int(cx), int(cy), int(btn), int(btn)}
 	t.Buttons = append(t.Buttons, Button{Rect: t.opacityRow, Hit: Hit{Kind: HitOpacity}})
-	cx += btn + gap
-	t.windowRow = core.Rect{int(cx), int(cy), int(btn), int(btn)}
-	t.Buttons = append(t.Buttons, Button{Rect: t.windowRow, Hit: Hit{Kind: HitWindowOpacity}})
-	t.paramsRow = core.Rect{}
-	if hasParams {
-		cx += btn + gap
-		t.paramsRow = core.Rect{int(cx), int(cy), int(btn), int(btn)}
-		t.Buttons = append(t.Buttons, Button{Rect: t.paramsRow, Hit: Hit{Kind: HitToolParams}})
-	}
 
 	// 弹出面板位置：贴在被点按钮下方，按屏幕宽度钳制
 	t.popupRect = core.Rect{}
@@ -201,19 +246,14 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 		switch t.Popup {
 		case PopupOpacity:
 			anchor = t.opacityRow
-		case PopupWindowOpacity:
-			anchor = t.windowRow
-			// 窗口不透明度是 5 档列表，面板更高
-			pw = int(180 * s)
-			ph = int(float64(len(core.WindowOpacityPresets))*34*s + 8*s)
-		case PopupLiquify, PopupTone:
-			anchor = t.paramsRow
+		case PopupParams:
+			anchor = t.paramAnchor
 			if anchor.Empty() {
-				anchor = t.windowRow
+				anchor = t.widthRow
 			}
-			// 多行滑块：左侧标签 60px + 轨道 + 右侧数值 56px
+			// 多行参数：左侧标签 60px + 轨道 + 右侧数值 56px
 			pw = int(320 * s)
-			ph = int(float64(t.PopupRows())*34*s + 12*s)
+			ph = int(float64(len(popupRows(t.Popup, st)))*34*s + 12*s)
 		}
 		px := anchor.X + anchor.W/2 - pw/2
 		if sw := int(st.ScreenW); sw > 0 {
@@ -233,12 +273,19 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	// 行高与内边距按当前面板类型算好，供命中换算复用
 	t.popupS = s
 	t.popupPad = int(6 * s)
-	if t.Popup == PopupWindowOpacity {
-		t.popupPad = int(4 * s)
-		t.popupRowH = int(34 * s)
-	} else {
-		t.popupRowH = int(34 * s)
+	t.popupRowH = int(34 * s)
+	t.popupRowsN = len(popupRows(t.Popup, st))
+}
+
+// toolPillW 返回某个工具按钮的宽度：图标之外再留出内联数值的位置。
+func toolPillW(t core.Tool, s, btn float64) float64 {
+	switch t {
+	case core.ToolPen, core.ToolPencil:
+		return btn + 24*s
+	case core.ToolTone:
+		return btn + 48*s
 	}
+	return btn
 }
 
 // At 返回坐标下的命中（没有则 HitNone）。弹出面板优先。
@@ -298,30 +345,20 @@ func (t *Toolbar) RenderPopup(im *core.Image, st ViewState, txt core.TextRendere
 
 // drawPopup 画展开面板的内容：每行一个滑块（标签 + 轨道 + 右侧数值），不画底色。
 func (t *Toolbar) drawPopup(im *core.Image, st ViewState, txt core.TextRenderer, r core.FRect) {
-	s := st.DPI
-	if s <= 0 {
-		s = 1
-	}
-	if t.Popup == PopupWindowOpacity {
-		// 窗口不透明度是 5 档预设列表，不走滑块
-		t.drawOpacityMenu(im, st, txt, r)
-		return
-	}
-	for i := 0; i < t.PopupRows(); i++ {
+	for i, pr := range popupRows(t.Popup, st) {
 		row := core.FRect{r.X, r.Y + float64(t.popupPad) + float64(i*t.popupRowH), r.W, float64(t.popupRowH)}
-		t.drawSliderRow(im, st, txt, row, i)
+		t.drawSliderRow(im, st, txt, row, pr)
 	}
 }
 
 // drawSliderRow 画一行：左侧标签、中间轨道、右侧数值，全部与 picSSS 的 _popupSlider 同款。
-func (t *Toolbar) drawSliderRow(im *core.Image, st ViewState, txt core.TextRenderer, row core.FRect, i int) {
+func (t *Toolbar) drawSliderRow(im *core.Image, st ViewState, txt core.TextRenderer, row core.FRect, pr ParamRow) {
 	th := t.Theme
 	s := st.DPI
 	if s <= 0 {
 		s = 1
 	}
-	label, value, minV, maxV, format := t.popupRowSpec(st, i)
-	frac := clamp01((value - minV) / (maxV - minV))
+	frac := clamp01((pr.Value - pr.Min) / (pr.Max - pr.Min))
 
 	labelW := 60 * s
 	valueW := 56 * s
@@ -342,11 +379,11 @@ func (t *Toolbar) drawSliderRow(im *core.Image, st ViewState, txt core.TextRende
 	if txt == nil {
 		return
 	}
-	lv := txt.Render(label, 12*s, false, th.TextColor)
+	lv := txt.Render(pr.Label, 12*s, false, th.TextColor)
 	if lv.Valid() {
 		im.Draw(lv, int(row.X+pad), int(row.Y+row.H/2)-lv.H/2)
 	}
-	val := txt.Render(formatValue(value, format), 11.5*s, false, th.Muted)
+	val := txt.Render(formatValue(pr.Value, pr.Format), 11.5*s, false, th.Muted)
 	if val.Valid() {
 		im.Draw(val, int(row.Right()-pad)-val.W, int(row.Y+row.H/2)-val.H/2)
 	}
@@ -361,28 +398,43 @@ const (
 	formatRaw
 )
 
-// popupRowSpec 返回某行的标签、当前值、范围与格式。
-func (t *Toolbar) popupRowSpec(st ViewState, i int) (label string, value, minV, maxV float64, format int) {
-	switch t.Popup {
-	case PopupWidth:
-		return "直径", st.Width, 1, 64, formatPx
-	case PopupOpacity:
-		return "不透明度", st.Opacity, 0.05, 1, formatPct
-	case PopupLiquify:
-		if i == 0 {
-			return "强度", st.LiqStrength, 0, 1, formatPct
+// ParamRows 返回当前工具的专属参数行；没有专属参数时返回 nil。
+// 画笔类的直径与不透明度走工具条上两个独立按钮，不重复放进这里。
+func ParamRows(st ViewState) []ParamRow {
+	switch st.Tool {
+	case core.ToolBucket:
+		return []ParamRow{
+			{Label: "容差", Value: st.BucketTolerance, Min: 0.01, Max: 0.5, Format: formatPct, Key: ParamBucketTolerance},
 		}
-		return "硬度", st.LiqHardness, 0, 1, formatPct
-	case PopupTone:
-		switch i {
-		case 0:
-			return "大小", st.ToneScale, 0.1, 8, formatScale
-		case 1:
-			return "密度", st.ToneDensity, 0, 100, formatRaw
+	case core.ToolLiquify:
+		return []ParamRow{
+			{Label: "强度", Value: st.LiqStrength, Min: 0.05, Max: 1, Format: formatPct, Key: ParamLiquifyStrength},
+			{Label: "硬度", Value: st.LiqHardness, Min: 0, Max: 1, Format: formatPct, Key: ParamLiquifyHardness},
 		}
-		return "角度", st.ToneAngle, 0, 90, formatDeg
+	case core.ToolTone:
+		return []ParamRow{
+			{Label: "大小", Value: st.ToneScale, Min: 0.1, Max: 8, Format: formatScale, Key: ParamToneScale},
+			{Label: "密度", Value: st.ToneDensity, Min: 1, Max: 100, Format: formatRaw, Key: ParamToneDensity},
+		}
+	case core.ToolMosaic:
+		return []ParamRow{
+			{Label: "块大小", Value: st.MosaicBlock, Min: 3, Max: 64, Format: formatPx, Key: ParamMosaicBlock},
+		}
 	}
-	return "", 0, 0, 1, formatPx
+	return nil
+}
+
+// popupRows 返回某个弹出面板要显示的行。
+func popupRows(kind int, st ViewState) []ParamRow {
+	switch kind {
+	case PopupWidth:
+		return []ParamRow{{Label: "直径", Value: st.Width, Min: 1, Max: 64, Format: formatPx, Key: ParamWidth}}
+	case PopupOpacity:
+		return []ParamRow{{Label: "不透明度", Value: st.Opacity, Min: 0.05, Max: 1, Format: formatPct, Key: ParamOpacity}}
+	case PopupParams:
+		return ParamRows(st)
+	}
+	return nil
 }
 
 func formatValue(v float64, format int) string {
@@ -400,98 +452,28 @@ func formatValue(v float64, format int) string {
 	return itoa(int(v+0.5)) + " px"
 }
 
-// drawOpacityMenu 画窗口不透明度的 5 档预设列表，对齐 picSSS 的 PopupMenuButton。
-func (t *Toolbar) drawOpacityMenu(im *core.Image, st ViewState, txt core.TextRenderer, r core.FRect) {
-	s := st.DPI
-	if s <= 0 {
-		s = 1
-	}
-	rowH := 34 * s
-	pad := 4 * s
-	for i, p := range core.WindowOpacityPresets {
-		row := core.FRect{r.X + pad, r.Y + pad + float64(i)*rowH, r.W - pad*2, rowH}
-		pct := int(p*100 + 0.5)
-		cur := int(st.WindowOpacity*100+0.5) == pct
-		if cur {
-			im.FillRoundRectF(row, 8*s, t.Theme.SelFill)
-		}
-		if txt == nil {
-			continue
-		}
-		label := "窗口 " + itoa(pct) + "%"
-		v := txt.Render(label, 12*s, cur, t.Theme.TextColor)
-		if v.Valid() {
-			im.Draw(v, int(row.X+12*s), int(row.Y+row.H/2)-v.H/2)
-		}
-		if cur {
-			mark := txt.Render("✓", 12*s, false, t.Theme.Accent)
-			if mark.Valid() {
-				im.Draw(mark, int(row.Right()-12*s)-mark.W, int(row.Y+row.H/2)-mark.H/2)
-			}
-		}
-	}
-}
-
-// PopupSlider 返回弹出面板里滑块轨道的可拖区域（与绘制时的轨道同宽）。
-// PopupRows 返回当前面板的行数：滑块面板每行一个参数，窗口不透明度是 5 档列表。
-func (t *Toolbar) PopupRows() int {
-	switch t.Popup {
-	case PopupLiquify:
-		return 2
-	case PopupTone:
-		return 3
-	case PopupWindowOpacity:
-		return len(core.WindowOpacityPresets)
-	}
-	return 1
-}
+// PopupRows 返回当前面板的行数（Layout 时按工具算好）。
+func (t *Toolbar) PopupRows() int { return t.popupRowsN }
 
 // PopupRowAt 把面板内的纵坐标换算成行号。
 func (t *Toolbar) PopupRowAt(y int) int {
-	if t.popupRowH <= 0 {
+	if t.popupRowH <= 0 || t.popupRowsN <= 0 {
 		return 0
 	}
 	i := (y - t.popupRect.Y - t.popupPad) / t.popupRowH
 	if i < 0 {
 		i = 0
 	}
-	if n := t.PopupRows(); i >= n {
-		i = n - 1
+	if i >= t.popupRowsN {
+		i = t.popupRowsN - 1
 	}
 	return i
 }
 
-// PopupRowLabel 返回每行的中文标签（滑块面板多行时需要说明参数含义）。
-func (t *Toolbar) PopupRowLabel(i int) string {
-	switch t.Popup {
-	case PopupWidth:
-		return "直径"
-	case PopupOpacity:
-		return "不透明度"
-	case PopupLiquify:
-		if i == 0 {
-			return "强度"
-		}
-		return "硬度"
-	case PopupTone:
-		switch i {
-		case 0:
-			return "大小"
-		case 1:
-			return "密度"
-		}
-		return "角度"
-	}
-	return ""
-}
-
 // PopupSliderAt 返回第 row 行滑块轨道的可拖区域（屏幕坐标）。
 func (t *Toolbar) PopupSliderAt(row int) core.Rect {
-	if t.Popup == PopupNone || row < 0 || row >= t.PopupRows() {
+	if t.Popup == PopupNone || row < 0 || row >= t.popupRowsN {
 		return core.Rect{}
-	}
-	if t.Popup == PopupWindowOpacity {
-		return t.popupRect
 	}
 	s := t.popupS
 	if s <= 0 {
@@ -542,8 +524,34 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 		if !toolUsable(b.Hit.Tool, st) {
 			c = th.IconDim
 		}
-		drawToolIcon(im, b.Hit.Tool, float64(b.Rect.X)+float64(b.Rect.W)/2,
-			float64(b.Rect.Y)+float64(b.Rect.H)/2, th.IconSize*s, c)
+		// 画笔 / 铅笔 / 网点把当前数值直接写在按钮里（picSSS 的做法）
+		iconCx := br.X + br.W/2
+		if v := toolValueText(b.Hit.Tool, st); v != "" {
+			iconCx = br.X + 18*s + 2*s
+		}
+		drawToolIcon(im, b.Hit.Tool, iconCx, br.Y+br.H/2, th.IconSize*s, c)
+		if txt != nil {
+			if v := toolValueText(b.Hit.Tool, st); v != "" {
+				label := txt.Render(v, 12.5*s, b.Hit.Tool != core.ToolTone, th.TextColor)
+				if label.Valid() {
+					im.Draw(label, int(iconCx+th.IconSize*s/2+6*s), int(br.Y+br.H/2)-label.H/2)
+				}
+			}
+		}
+
+	case HitPattern:
+		cx, cy := br.X+br.W/2, br.Y+br.H/2
+		half := br.W / 2
+		im.FillCircle(cx, cy, half-1, core.RGB(255, 255, 255))
+		drawToneGlyph(im, cx, cy, half-5*s, b.Hit.Row+1, th.Icon)
+		if b.Hit.Row+1 == st.TonePattern {
+			im.StrokeCircle(cx, cy, half-1, 3*s, core.RGB(17, 17, 17))
+		} else {
+			im.StrokeCircle(cx, cy, half-1, 1*s, core.RGB(200, 200, 204))
+		}
+		if hot {
+			im.StrokeCircle(cx, cy, half+1.5*s, 1.5*s, core.RGBA(255, 255, 255, 150))
+		}
 
 	case HitUndo, HitRedo, HitCopy, HitPin, HitSave, HitCancel:
 		enabled := true
@@ -576,14 +584,15 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 		cx, cy := br.X+br.W/2, br.Y+br.H/2
 		half := br.W / 2
 		im.FillCircle(cx, cy, half, b.Hit.Color)
-		if b.Hit.Color.IsLight() {
+		if b.Hit.Color.IsLight() && st.Color != b.Hit.Color {
 			im.StrokeCircle(cx, cy, half-0.5, 1, core.RGBA(0, 0, 0, 60))
 		}
+		// 选中色：3px 深色描边压在色块边缘，与 picSSS 的 3px 边框一致
 		if st.Color == b.Hit.Color {
-			im.StrokeCircle(cx, cy, half+2.5*s, 2*s, th.TextColor)
+			im.StrokeCircle(cx, cy, half-1.5, 3*s, core.RGB(17, 17, 17))
 		}
 		if hot {
-			im.StrokeCircle(cx, cy, half+2.5*s, 1.5*s, core.RGBA(255, 255, 255, 150))
+			im.StrokeCircle(cx, cy, half+3*s, 1.5*s, core.RGBA(255, 255, 255, 150))
 		}
 
 	case HitPalette:
@@ -638,17 +647,8 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 		}, core.RGBA(c.R, c.G, c.B, 170))
 		im.FillCircle(br.X+br.W/2, br.Y+15*s, 4.4*s, core.RGBA(c.R, c.G, c.B, 200))
 
-	case HitWindowOpacity:
-		if hot || t.Popup == PopupWindowOpacity {
-			im.FillRoundRectF(br, th.BtnRadius*s, th.SelFill)
-		}
-		// 半透明方块：整窗透明度的图标
-		box := core.FRect{br.X + 8*s, br.Y + 8*s, br.W - 16*s, br.H - 16*s}
-		im.FillRoundRectF(box, 4*s, core.RGBA(0, 0, 0, 30))
-		im.FillRoundRectF(core.FRect{box.X, box.Y, box.W * 0.62, box.H * 0.62}, 4*s, th.Icon)
-
 	case HitToolParams:
-		if hot || t.Popup == PopupLiquify || t.Popup == PopupTone {
+		if hot || t.Popup == PopupParams {
 			im.FillRoundRectF(br, th.BtnRadius*s, th.SelFill)
 		}
 		// 滑杆组：三条横线，各带一个圆点，表示"当前工具的参数"
@@ -669,6 +669,67 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 }
 
 func sameHitRect(a, b Hit) bool { return true }
+
+// toolValueText 返回工具按钮里内联显示的数值；没有就返回空串。
+func toolValueText(t core.Tool, st ViewState) string {
+	switch t {
+	case core.ToolPen, core.ToolPencil:
+		return itoa(int(st.Width + 0.5))
+	case core.ToolTone:
+		return f1(st.ToneScale) + " " + itoa(int(st.ToneDensity+0.5))
+	}
+	return ""
+}
+
+// f1 保留一位小数。
+func f1(v float64) string {
+	d := int(v*10 + 0.5)
+	if d < 0 {
+		d = 0
+	}
+	return itoa(d/10) + "." + itoa(d%10)
+}
+
+// drawToneGlyph 画一个网屏图样缩略图，对应六种预设的视觉差别。
+func drawToneGlyph(im *core.Image, cx, cy, r float64, pattern int, c core.Color) {
+	switch pattern {
+	case 1: // 细点
+		for gy := -1; gy <= 1; gy++ {
+			for gx := -1; gx <= 1; gx++ {
+				im.FillCircle(cx+float64(gx)*r*0.60, cy+float64(gy)*r*0.60, r*0.16, c)
+			}
+		}
+	case 2: // 中点
+		for gy := -1; gy <= 1; gy++ {
+			for gx := -1; gx <= 1; gx++ {
+				im.FillCircle(cx+float64(gx)*r*0.62, cy+float64(gy)*r*0.62, r*0.24, c)
+			}
+		}
+	case 3: // 密点
+		for gy := -2; gy <= 2; gy++ {
+			for gx := -2; gx <= 2; gx++ {
+				im.FillCircle(cx+float64(gx)*r*0.38, cy+float64(gy)*r*0.38, r*0.15, c)
+			}
+		}
+	case 4: // 横线
+		for i := -1; i <= 1; i++ {
+			im.FillRectF(core.FRect{cx - r, cy + float64(i)*r*0.52 - r*0.09, 2 * r, r * 0.18}, c)
+		}
+	case 5: // 斜线
+		for i := -1; i <= 1; i++ {
+			for k := 0; k < 5; k++ {
+				x := cx + float64(i)*r*0.55 + (float64(k)-2)*r*0.30
+				y := cy + (float64(k)-2)*r*0.30
+				im.FillCircle(x, y, r*0.11, c)
+			}
+		}
+	case 6: // 交叉网
+		for i := -1; i <= 1; i++ {
+			im.FillRectF(core.FRect{cx - r, cy + float64(i)*r*0.52 - r*0.08, 2 * r, r * 0.16}, c)
+			im.FillRectF(core.FRect{cx + float64(i)*r*0.52 - r*0.08, cy - r, r * 0.16, 2 * r}, c)
+		}
+	}
+}
 
 // WidthRow 返回笔宽滑块的矩形，供拖动时换算取值。
 func (t *Toolbar) WidthRow() core.Rect { return t.widthRow }

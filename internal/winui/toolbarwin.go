@@ -53,7 +53,7 @@ func newToolbarWindow(owner uintptr) (*toolbarWindow, error) {
 		tbClassOnce = true
 	}
 	hwnd, _, err := pCreateWindowExW.Call(
-		wsExTopmost|wsExToolWindow|wsExNoActivate|wsExLayered,
+		wsExTopmost|wsExToolWindow|wsExNoActivate,
 		uintptr(unsafe.Pointer(utf16Ptr(toolbarClassName))),
 		uintptr(unsafe.Pointer(utf16Ptr(""))),
 		wsPopup,
@@ -65,21 +65,6 @@ func newToolbarWindow(owner uintptr) (*toolbarWindow, error) {
 	t := &toolbarWindow{hwnd: hwnd, hInst: hInst, owner: owner}
 	toolbars[hwnd] = t
 	return t, nil
-}
-
-// applyOpacity 让工具条跟随整窗透明度，和 picSSS 画布窗口同一 alpha。
-func (t *toolbarWindow) applyOpacity(v float64) {
-	if v <= 0 {
-		v = 1
-	}
-	if v > 1 {
-		v = 1
-	}
-	if t.hwnd == 0 {
-		return
-	}
-	alpha := uint32(v*255 + 0.5)
-	pSetLayeredWindowAttributes.Call(t.hwnd, 0, uintptr(alpha), lwaAlpha)
 }
 
 func toolbarProc(hwnd, message, wParam, lParam uintptr) uintptr {

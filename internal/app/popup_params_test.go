@@ -52,37 +52,60 @@ func TestPopupValueMapping(t *testing.T) {
 	}
 }
 
-// TestWindowOpacityMenuHit 确认点击第 4 行会把整窗透明度设成 0.4 并回调窗口层。
-func TestWindowOpacityMenuHit(t *testing.T) {
+// TestBucketTolerancePopup 确认油漆桶只有一行"容差"，且范围 0.01..0.5。
+func TestBucketTolerancePopup(t *testing.T) {
 	a := newPopupTestApp(t)
-	a.WindowOpacity = 1
-	var got float64
-	a.OnWindowOpacity = func(v float64) { got = v }
-
-	a.Toolbar.Popup = ui.PopupWindowOpacity
+	a.Tool = core.ToolBucket
+	a.Toolbar.Popup = ui.PopupParams
 	a.UpdateToolbar()
-	r := a.Toolbar.PopupRect()
-	rowH := 34
-	a.Cursor = core.Pt{X: float64(r.X + r.W/2), Y: float64(r.Y + 4 + 3*rowH + rowH/2)}
-	a.applyPopupValue()
 
-	if a.WindowOpacity != 0.4 {
-		t.Fatalf("WindowOpacity=%.2f，期望 0.4", a.WindowOpacity)
+	if n := a.Toolbar.PopupRows(); n != 1 {
+		t.Fatalf("油漆桶参数行 %d，期望 1", n)
 	}
-	if got != 0.4 {
-		t.Fatalf("OnWindowOpacity 收到 %.2f，期望 0.4", got)
+	a.popupRow = 0
+	row := a.Toolbar.PopupSliderAt(0)
+	a.Cursor = core.Pt{X: float64(row.X + row.W), Y: float64(row.Y + row.H/2)}
+	a.applyPopupValue()
+	if a.BucketTolerance < 0.49 {
+		t.Fatalf("容差上限应为 0.5，实际 %.3f", a.BucketTolerance)
 	}
+	a.Cursor = core.Pt{X: float64(row.X), Y: float64(row.Y + row.H/2)}
+	a.applyPopupValue()
+	if a.BucketTolerance > 0.02 {
+		t.Fatalf("容差下限应为 0.01，实际 %.3f", a.BucketTolerance)
+	}
+}
+
+// TestBucketToleranceRecorded 确认容差写进 Item 并可在重放时还原。
+func TestBucketToleranceRecorded(t *testing.T) {
+	a := newPopupTestApp(t)
+	a.Tool = core.ToolBucket
+	a.BucketTolerance = 0.2
+
+	a.beginAnnotation(core.Pt{X: 300, Y: 300}, 1, true)
+	if len(a.Items) != 1 {
+		t.Fatalf("items=%d", len(a.Items))
+	}
+	it := a.Items[0]
+	if !it.BucketSet || it.BucketTol != 0.2 {
+		t.Fatalf("bucket tol 未记录: set=%v tol=%.3f", it.BucketSet, it.BucketTol)
+	}
+
+	// 重放时 RenderItem 会读 it.BucketTol（见 core.TestRenderItemBucketUsesTolerance）
 }
 
 // TestLiquifyPopupRows 确认液化两行滑块（强度/硬度）分别映射到对应参数。
 func TestLiquifyPopupRows(t *testing.T) {
 	a := newPopupTestApp(t)
 	a.Tool = core.ToolLiquify
-	a.Toolbar.Popup = ui.PopupLiquify
+	a.Toolbar.Popup = ui.PopupParams
 	a.UpdateToolbar()
 
+	if n := a.Toolbar.PopupRows(); n != 2 {
+		t.Fatalf("液化参数行 %d，期望 2", n)
+	}
+
 	a.popupRow = 0
-	a.UpdateToolbar()
 	row := a.Toolbar.PopupSliderAt(0)
 	a.Cursor = core.Pt{X: float64(row.X + row.W), Y: float64(row.Y + row.H/2)}
 	a.applyPopupValue()
@@ -91,7 +114,6 @@ func TestLiquifyPopupRows(t *testing.T) {
 	}
 
 	a.popupRow = 1
-	a.UpdateToolbar()
 	row = a.Toolbar.PopupSliderAt(1)
 	a.Cursor = core.Pt{X: float64(row.X), Y: float64(row.Y + row.H/2)}
 	a.applyPopupValue()
@@ -104,23 +126,24 @@ func TestLiquifyPopupRows(t *testing.T) {
 func TestTonePopupRows(t *testing.T) {
 	a := newPopupTestApp(t)
 	a.Tool = core.ToolTone
-	a.Toolbar.Popup = ui.PopupTone
+	a.Toolbar.Popup = ui.PopupParams
 	a.UpdateToolbar()
 
+	if n := a.Toolbar.PopupRows(); n != 2 {
+		t.Fatalf("网点参数行 %d，期望 2（大小/密度，角度由六个预设决定）", n)
+	}
+
 	for _, tc := range []struct {
-		row  int
+		row   int
 		right bool
-		want float64
-		low  bool
+		want  float64
+		low   bool
 	}{
-		{0, true, 8, false},    // 大小上限 8x
-		{1, true, 100, false},  // 密度上限 100
-		{2, true, 90, false},   // 角度上限 90°
-		{1, false, 0, true},    // 密度下限 0
-		{2, false, 0, true},    // 角度下限 0
+		{0, true, 8, false},   // 大小上限 8x
+		{1, true, 100, false}, // 密度上限 100
+		{1, false, 1, true},   // 密度下限 1
 	} {
 		a.popupRow = tc.row
-		a.UpdateToolbar()
 		row := a.Toolbar.PopupSliderAt(tc.row)
 		x := float64(row.X)
 		if tc.right {
@@ -134,8 +157,6 @@ func TestTonePopupRows(t *testing.T) {
 			got = a.ToneScale
 		case 1:
 			got = a.ToneDensity
-		case 2:
-			got = a.ToneAngle
 		}
 		if tc.low {
 			if got > tc.want+0.5 {

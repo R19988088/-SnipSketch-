@@ -34,9 +34,6 @@ var Palette = []Color{
 	RGB(0x8B, 0x5C, 0xF6), // 紫
 }
 
-// WindowOpacityPresets 是整窗透明度的 5 档预设，对齐 picSSS 的窗口不透明度菜单。
-var WindowOpacityPresets = []float64{1, 0.8, 0.6, 0.4, 0.2}
-
 // 亮色系判定，用于给色板加描边、决定序号文字的对比色。
 func (c Color) Luma() float64 {
 	return (0.299*float64(c.R) + 0.587*float64(c.G) + 0.114*float64(c.B)) / 255

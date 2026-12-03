@@ -147,7 +147,7 @@ func (t Tool) Shortcut() byte {
 
 // 工具条上的排列顺序，对齐 picSSS 的画布工具：画笔 / 橡皮 / 填充 / 液化 / 网点 + 截图需要的移动与马赛克。
 var ToolOrder = []Tool{
-	ToolSelect, ToolEraser, ToolPen, ToolBucket, ToolLiquify, ToolTone, ToolMosaic,
+	ToolSelect, ToolEraser, ToolPen, ToolPencil, ToolTone, ToolBucket, ToolLiquify, ToolMosaic,
 }
 
 // Item 是一条标注。
@@ -178,6 +178,13 @@ type Item struct {
 	LiqHardness float64
 	LiqStrength float64
 	LiqSet      bool
+	// TonePattern 是网屏图样（1..6），ToneSet 为真时按记录值重放。
+	TonePattern int
+	// BucketTol 是油漆桶容差；BucketSet 为真时按记录值重放。
+	BucketTol float64
+	BucketSet bool
+	// Block 是马赛克块边长（px）；<=0 时退回到 Width。
+	Block int
 }
 
 // Alpha 返回 Item 的合成 alpha：未设置 Opacity（0）时按不透明处理。
@@ -234,6 +241,9 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 			prof.Scale = it.ToneScale
 			prof.Density = it.ToneDensity
 			prof.Angle = it.ToneAngle
+			if it.TonePattern > 0 {
+				prof.Pattern = it.TonePattern
+			}
 		} else if it.ToneScale > 0 {
 			prof.Scale = it.ToneScale
 		}
@@ -248,7 +258,11 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 	case ToolMosaic:
 		drawMosaic(layer, src, it)
 	case ToolBucket:
-		it.Box = BucketFill(layer, int(it.Start.X), int(it.Start.Y), it.Color, 0.06)
+		tol := 0.06
+		if it.BucketSet && it.BucketTol > 0 {
+			tol = it.BucketTol
+		}
+		it.Box = BucketFill(layer, int(it.Start.X), int(it.Start.Y), it.Color, tol)
 	case ToolLiquify:
 		it.Box = LiquifyReplay(layer, it)
 	case ToolText:
@@ -471,7 +485,11 @@ func drawMosaic(layer, src *Image, it *Item) {
 	if r.Empty() || src == nil || src.W != layer.W || src.H != layer.H {
 		return
 	}
-	block := maxInt(3, int(round(it.Width)))
+	block := it.Block
+	if block <= 0 {
+		block = int(round(it.Width))
+	}
+	block = maxInt(3, block)
 	for by := r.Y; by < r.Bottom(); by += block {
 		for bx := r.X; bx < r.Right(); bx += block {
 			bw := mini(block, r.Right()-bx)

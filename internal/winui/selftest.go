@@ -129,17 +129,18 @@ func SelfTest(outDir string) error {
 		return err
 	}
 
-	// 液化与网点各自的多行参数面板
+	// 每个有专属参数的工具各导一张，验证参数面板
 	for _, tc := range []struct {
-		tool  core.Tool
-		popup int
-		name  string
+		tool core.Tool
+		name string
 	}{
-		{core.ToolLiquify, ui.PopupLiquify, "selftest-liquify.png"},
-		{core.ToolTone, ui.PopupTone, "selftest-tone.png"},
+		{core.ToolBucket, "selftest-bucket.png"},
+		{core.ToolMosaic, "selftest-mosaic.png"},
+		{core.ToolLiquify, "selftest-liquify.png"},
+		{core.ToolTone, "selftest-tone.png"},
 	} {
 		a.Tool = tc.tool
-		a.Toolbar.Popup = tc.popup
+		a.Toolbar.Popup = ui.PopupParams
 		a.UpdateToolbar()
 		dst := core.NewImage(im.W, im.H)
 		a.Render(dst)

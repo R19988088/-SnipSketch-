@@ -18,7 +18,9 @@ type userSettings struct {
 	LiqStrength   *float64 `json:"liqStrength,omitempty"`
 	ToneDensity   *float64 `json:"toneDensity,omitempty"`
 	ToneAngle     *float64 `json:"toneAngle,omitempty"`
-	WindowOpacity float64  `json:"windowOpacity"`
+	BucketTol     *float64 `json:"bucketTolerance,omitempty"`
+	MosaicBlock   *float64 `json:"mosaicBlock,omitempty"`
+	TonePattern   *float64 `json:"tonePattern,omitempty"`
 }
 
 const (
@@ -108,31 +110,46 @@ func defaultToneAngle() float64 {
 	return 45
 }
 
-// defaultWindowOpacity 恢复整窗透明度，只接受 picSSS 的 5 档预设值。
-func defaultWindowOpacity() float64 {
-	v := loadSettings().WindowOpacity
-	for _, p := range presetWindowOpacity {
-		if v == p {
-			return v
-		}
+// defaultBucketTolerance 恢复油漆桶容差，默认 0.06（与原硬编码一致）。
+func defaultBucketTolerance() float64 {
+	if v := loadSettings().BucketTol; v != nil && *v >= 0.01 && *v <= 0.5 {
+		return *v
 	}
-	return 1
+	return 0.06
 }
 
-var presetWindowOpacity = []float64{1, 0.8, 0.6, 0.4, 0.2}
+// defaultMosaicBlock 恢复马赛克块边长，默认 8px。
+func defaultMosaicBlock() float64 {
+	if v := loadSettings().MosaicBlock; v != nil && *v >= 3 && *v <= 64 {
+		return *v
+	}
+	return 8
+}
+
+// defaultTonePattern 恢复网屏图样，默认 2（密点，picSSS 六预设里的第二个）。
+func defaultTonePattern() int {
+	if v := loadSettings().TonePattern; v != nil && *v >= 1 && *v <= 6 {
+		return int(*v)
+	}
+	return 2
+}
 
 func (a *App) saveSettings() {
 	hard, strength := a.LiqHardness, a.LiqStrength
 	density, angle := a.ToneDensity, a.ToneAngle
+	bucket, mosaic := a.BucketTolerance, a.MosaicBlock
+	pattern := float64(a.TonePattern)
 	body, err := json.Marshal(userSettings{
-		Width:         a.Width,
-		Opacity:       a.Opacity,
-		ToneScale:     a.ToneScale,
-		LiqHardness:   &hard,
-		LiqStrength:   &strength,
-		ToneDensity:   &density,
-		ToneAngle:     &angle,
-		WindowOpacity: a.WindowOpacity,
+		Width:       a.Width,
+		Opacity:     a.Opacity,
+		ToneScale:   a.ToneScale,
+		LiqHardness: &hard,
+		LiqStrength: &strength,
+		ToneDensity: &density,
+		ToneAngle:   &angle,
+		BucketTol:   &bucket,
+		MosaicBlock: &mosaic,
+		TonePattern: &pattern,
 	})
 	if err != nil {
 		return

@@ -24,7 +24,6 @@ type popupWindow struct {
 	version     int
 	visible     bool
 	lastBox     core.Rect
-	alpha       float64
 	brush       uintptr
 }
 
@@ -49,7 +48,7 @@ func newPopupWindow(owner uintptr) (*popupWindow, error) {
 		ppClassOnce = true
 	}
 	hwnd, _, err := pCreateWindowExW.Call(
-		wsExTopmost|wsExToolWindow|wsExNoActivate|wsExLayered,
+		wsExTopmost|wsExToolWindow|wsExNoActivate,
 		uintptr(unsafe.Pointer(utf16Ptr(popupClassName))),
 		uintptr(unsafe.Pointer(utf16Ptr(""))),
 		wsPopup,
@@ -58,7 +57,7 @@ func newPopupWindow(owner uintptr) (*popupWindow, error) {
 	if hwnd == 0 {
 		return nil, fmt.Errorf("CreateWindowExW(popup) 失败: %v", err)
 	}
-	p := &popupWindow{hwnd: hwnd, hInst: hInst, owner: owner, alpha: 1}
+	p := &popupWindow{hwnd: hwnd, hInst: hInst, owner: owner}
 	popups[hwnd] = p
 	return p, nil
 }
@@ -100,8 +99,12 @@ func popupProc(hwnd, message, wParam, lParam uintptr) uintptr {
 // 不画任何圆角矩形或阴影。
 const panelColor = 0x00F7F7F8
 
-// sysMenuColor 兼容旧名：返回面板底色（COLORREF 顺序：低字节 R）。
-func sysMenuColor() uint32 { return panelColor }
+// 面板底色按 RGB 直接给分量，避免在 COLORREF 的低字节上绕一圈。
+const (
+	panelR = 0xF7
+	panelG = 0xF7
+	panelB = 0xF8
+)
 
 func (p *popupWindow) rebuild() {
 	if p.memDC != 0 {
@@ -169,31 +172,13 @@ func (p *popupWindow) hide() {
 	}
 }
 
-func (p *popupWindow) applyOpacity(v float64) {
-	if v <= 0 {
-		v = 1
-	}
-	if v > 1 {
-		v = 1
-	}
-	p.alpha = v
-	if p.hwnd == 0 {
-		return
-	}
-	alpha := uint32(v*255 + 0.5)
-	pSetLayeredWindowAttributes.Call(p.hwnd, 0, uintptr(alpha), lwaAlpha)
-}
+func (p *popupWindow) applyOpacity(v float64) {}
 
-// upload 把透明底的滑块内容叠到系统菜单色上。
+// upload 把透明底的滑块内容叠到窗口底色上（底色本身由纯色刷 */
 func (p *popupWindow) upload(img *core.Image) {
 	if p.bits == nil {
 		return
 	}
-	mc := sysMenuColor()
-	// GetSysColor 返回 COLORREF：低字节是 R，其次 G，再 B
-	mr := mc & 0xFF
-	mg := (mc >> 8) & 0xFF
-	mb := (mc >> 16) & 0xFF
 	dst := unsafe.Slice((*uint32)(p.bits), p.w*p.h)
 	for i := range dst {
 		var s uint32
@@ -202,13 +187,13 @@ func (p *popupWindow) upload(img *core.Image) {
 		}
 		a := (s >> 24) & 0xFF
 		if a == 0 {
-			dst[i] = 0xFF000000 | mc
+			dst[i] = 0xFF000000 | panelR<<16 | panelG<<8 | panelB
 			continue
 		}
 		ia := 255 - a
-		r := ((s>>16)&0xFF)*a + mr*ia
-		g := ((s >> 8) & 0xFF)*a + mg*ia
-		b := (s & 0xFF) * a + mb*ia
+		r := ((s>>16)&0xFF)*a + panelR*ia
+		g := ((s >> 8) & 0xFF) * a + panelG*ia
+		b := (s & 0xFF) * a + panelB*ia
 		dst[i] = 0xFF000000 | (r/255)<<16 | (g/255)<<8 | (b / 255)
 	}
 }
