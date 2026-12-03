@@ -37,6 +37,40 @@ type Theme struct {
 	Accent    core.Color
 }
 
+// PicSSSTheme 直接对齐 picSSS 画布工具条的 Material 浅色外观：
+// 0xf7f7f7f8 面板、圆角 18、图标 0xff34343a、选中 0xffdedee2、28px 色板。
+func PicSSSTheme() Theme {
+	return Theme{
+		PanelRadius: 18,
+		PanelPad:    10,
+		PanelFill:   core.RGBA(247, 247, 248, 247),
+		PanelStroke: core.RGBA(0, 0, 0, 16),
+		PanelShadow: 8, // 小投影：只扩散 8px
+		GlassTint:   core.RGBA(255, 255, 255, 0),
+		RowGap:      8,
+		GroupGap:    10,
+
+		BtnSide:   40,
+		BtnRadius: 12,
+		BtnGap:    2,
+		IconSize:  20,
+		HoverFill: core.RGBA(0, 0, 0, 14),
+		PressFill: core.RGBA(0, 0, 0, 26),
+		SelFill:   core.RGB(222, 222, 226),
+		Icon:      core.RGB(52, 52, 58),
+		IconDim:   core.RGBA(52, 52, 58, 90),
+
+		SwatchSide:   28,
+		SwatchGap:    4,
+		SwatchStroke: core.RGBA(0, 0, 0, 40),
+
+		TextColor: core.RGB(26, 26, 30),
+		SubText:   core.RGBA(26, 26, 30, 170),
+		Muted:     core.RGBA(26, 26, 30, 110),
+		Accent:    core.RGB(40, 124, 255),
+	}
+}
+
 // DarkTheme 对齐 SnapClick 的 hudWindow 深色玻璃质感。
 func DarkTheme() Theme {
 	return Theme{

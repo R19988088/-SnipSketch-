@@ -137,7 +137,7 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 		Pressure:    true,
 		PS:          core.DefaultPressureSettings(),
 		NumberN:     1,
-		Toolbar:     ui.Toolbar{Theme: ui.DarkTheme()},
+		Toolbar:     ui.Toolbar{Theme: ui.PicSSSTheme()},
 		ShowToolbar: false,
 		PenSource:   "Ink",
 	}
@@ -557,7 +557,7 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			Opacity: a.Opacity,
 			Points:  []core.Pt{loc},
 			Widths:  []float64{a.Width},
-			Box:     core.ToneApplySegment(a.Layer, loc, loc, a.Width/2, a.Width/2, core.DefaultToneProfile()),
+			Box:     core.ToneApplySegment(a.Layer, loc, loc, a.Width/2, a.Width/2, core.DefaultToneProfile(), a.Color),
 		}
 		a.Invalidate(a.curItem.Box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 		a.dragBox = a.curItem.Box
@@ -652,7 +652,7 @@ func (a *App) updateTone(p core.Pt) {
 	a.curItem.Points = append(a.curItem.Points, loc)
 	a.curItem.Widths = append(a.curItem.Widths, a.Width)
 	a.curItem.End = loc
-	box := core.ToneApplySegment(a.Layer, prev, loc, a.Width/2, a.Width/2, core.DefaultToneProfile())
+	box := core.ToneApplySegment(a.Layer, prev, loc, a.Width/2, a.Width/2, core.DefaultToneProfile(), a.Color)
 	if !box.Empty() {
 		a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 		a.dragBox = unionBox(a.dragBox, box)

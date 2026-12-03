@@ -219,7 +219,7 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
 		RenderStrokeItem(layer, it)
 	case ToolTone:
-		it.Box = ToneApply(layer, it.Points, it.Widths, DefaultToneProfile())
+		it.Box = ToneApply(layer, it.Points, it.Widths, DefaultToneProfile(), it.Color)
 	case ToolHighlight:
 		r := rectFrom(it.Start, it.End)
 		if r.W < 1 || r.H < 1 {

@@ -113,7 +113,7 @@ func hashUnit(x, y float64, salt uint32) float64 {
 }
 
 // ToneApply 在图层上把 pts 折线经过的区域转成网点：逐段应用，保持与实时绘制同序。
-func ToneApply(layer *Image, pts []Pt, widths []float64, prof ToneProfile) Rect {
+func ToneApply(layer *Image, pts []Pt, widths []float64, prof ToneProfile, ink Color) Rect {
 	if layer == nil || !layer.Valid() || len(pts) == 0 {
 		return Rect{}
 	}
@@ -123,7 +123,7 @@ func ToneApply(layer *Image, pts []Pt, widths []float64, prof ToneProfile) Rect 
 		if len(widths) > 0 {
 			w = widths[0]
 		}
-		return ToneApplySegment(layer, pts[0], pts[0], w/2, w/2, prof)
+		return ToneApplySegment(layer, pts[0], pts[0], w/2, w/2, prof, ink)
 	}
 	for i := 1; i < len(pts); i++ {
 		wa, wb := 1.0, 1.0
@@ -133,46 +133,48 @@ func ToneApply(layer *Image, pts []Pt, widths []float64, prof ToneProfile) Rect 
 		if i < len(widths) {
 			wb = widths[i]
 		}
-		box = unionRect(box, ToneApplySegment(layer, pts[i-1], pts[i], wa/2, wb/2, prof))
+		box = unionRect(box, ToneApplySegment(layer, pts[i-1], pts[i], wa/2, wb/2, prof, ink))
 	}
 	return box
 }
 
 // ToneApplySegment 把 a→b 一段胶囊覆盖转成网点，返回改动区域。
-func ToneApplySegment(layer *Image, a, b Pt, ra, rb float64, prof ToneProfile) Rect {
+// ink 是网点颜色：点内用它替换内容，点外保留原像素。
+func ToneApplySegment(layer *Image, a, b Pt, ra, rb float64, prof ToneProfile, ink Color) Rect {
 	if layer == nil || !layer.Valid() {
 		return Rect{}
 	}
 	if ra < 0.3 && rb < 0.3 {
 		return Rect{}
-	}
+    }
 	box := BoundsOf([]Pt{a, b}, maxF(ra, rb)+3).ToRect().Intersect(Rect{0, 0, layer.W, layer.H})
 	if box.Empty() {
 		return Rect{}
 	}
 	cov := make([]float64, box.W*box.H)
 	strokeSegmentCover(cov, box, a, b, ra, rb)
-	applyToneCover(layer, box, cov, prof)
+	applyToneCover(layer, box, cov, prof, ink)
 	return box
 }
 
-func applyToneCover(layer *Image, box Rect, cov []float64, prof ToneProfile) {
+func applyToneCover(layer *Image, box Rect, cov []float64, prof ToneProfile, ink Color) {
+	inkA := float64(ink.A) / 255
 	for y := 0; y < box.H; y++ {
 		for x := 0; x < box.W; x++ {
 			c := cov[y*box.W+x]
 			if c <= 0.01 {
 				continue
 			}
-			ink := c * tonePattern(1, float64(box.X+x)+0.5, float64(box.Y+y)+0.5, prof)
-			if ink <= 0.002 {
+			k := c * tonePattern(1, float64(box.X+x)+0.5, float64(box.Y+y)+0.5, prof) * inkA
+			if k <= 0.002 {
 				continue
 			}
 			i := (box.Y+y)*layer.W + (box.X + x)
 			px := layer.Pix[i]
-			r := float64((px>>16)&0xff) * (1 - ink)
-			g := float64((px>>8)&0xff) * (1 - ink)
-			b := float64(px&0xff) * (1 - ink)
-			a := ink + float64((px>>24)&0xff)*(1-ink)
+			r := float64((px>>16)&0xff)*(1-k) + float64(ink.R)*k
+			g := float64((px>>8)&0xff)*(1-k) + float64(ink.G)*k
+			b := float64(px&0xff)*(1-k) + float64(ink.B)*k
+			a := float64((px>>24)&0xff)*(1-k) + 255*k
 			layer.Pix[i] = uint32(byteOf(a))<<24 | uint32(byteOf(r))<<16 | uint32(byteOf(g))<<8 | uint32(byteOf(b))
 		}
 	}

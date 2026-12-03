@@ -60,7 +60,7 @@ func SelfTest(outDir string) error {
 		{X: 320, Y: float64(h)/2 + 120},
 		{X: 560, Y: float64(h)/2 + 120},
 	}
-	toneItem := core.Item{Tool: core.ToolTone, Start: tonePts[0], End: tonePts[2], Width: 56, Points: tonePts, Widths: []float64{56, 56, 56}}
+	toneItem := core.Item{Tool: core.ToolTone, Start: tonePts[0], End: tonePts[2], Width: 56, Points: tonePts, Widths: []float64{56, 56, 56}, Color: core.Palette[0]}
 	core.RenderItem(&toneItem, a.Layer, a.Src, txt)
 	a.Items = append(a.Items, toneItem)
 

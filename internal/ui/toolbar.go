@@ -193,11 +193,13 @@ func (t *Toolbar) Draw(im *core.Image, st ViewState, hovered Hit, txt core.TextR
 
 	// 投影 + 面板 + 顶部高光
 	if !t.SkipShadow {
-		im.DropShadow(r, th.PanelRadius*s, th.PanelShadow*s, 150)
+		im.DropShadow(r, th.PanelRadius*s, th.PanelShadow*s, 60)
 	}
 	im.FillRoundRectF(r, th.PanelRadius*s, th.PanelFill)
-	// 玻璃高光：上沿一条弱渐变带
-	im.FillRoundRectF(core.FRect{r.X + 1, r.Y + 1, r.W - 2, s * 1.2}, th.PanelRadius*s, th.GlassTint)
+	// 玻璃高光：只在主题给了非零值时画（picSSS 浅色主题没有这层）
+	if th.GlassTint.A > 0 {
+		im.FillRoundRectF(core.FRect{r.X + 1, r.Y + 1, r.W - 2, s * 1.2}, th.PanelRadius*s, th.GlassTint)
+	}
 	im.StrokeRoundRectF(r, th.PanelRadius*s, s, th.PanelStroke)
 
 	for _, b := range t.Buttons {
@@ -241,12 +243,9 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 		}
 		if selected {
 			im.FillRoundRectF(br, th.BtnRadius*s, th.SelFill)
-			im.StrokeRoundRectF(br, th.BtnRadius*s, s, core.RGBA(58, 140, 255, 150))
 		}
 		c := th.Icon
-		if selected {
-			c = core.RGB(120, 180, 255)
-		} else if !toolUsable(b.Hit.Tool, st) {
+		if !toolUsable(b.Hit.Tool, st) {
 			c = th.IconDim
 		}
 		drawToolIcon(im, b.Hit.Tool, float64(b.Rect.X)+float64(b.Rect.W)/2,
@@ -287,7 +286,7 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 			im.StrokeCircle(cx, cy, half-0.5, 1, core.RGBA(0, 0, 0, 60))
 		}
 		if st.Color == b.Hit.Color {
-			im.StrokeCircle(cx, cy, half+2.5*s, 2*s, core.RGB(58, 140, 255))
+			im.StrokeCircle(cx, cy, half+2.5*s, 2*s, th.TextColor)
 		}
 		if hot {
 			im.StrokeCircle(cx, cy, half+2.5*s, 1.5*s, core.RGBA(255, 255, 255, 150))
