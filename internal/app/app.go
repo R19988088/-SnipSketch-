@@ -1,0 +1,1249 @@
+package app
+
+import (
+	"image"
+	"image/png"
+	"math/rand"
+	"os"
+	"time"
+
+	"sketchshot/internal/core"
+	"sketchshot/internal/ui"
+)
+
+type Mode int
+
+// DimKeepPercent 是选区外保留的亮度百分比：88 表示只压暗 12%，看着仍是"变暗一点点"。
+// 想更暗就调小（如 80），想更亮就调大（如 92）。
+const DimKeepPercent = 88
+
+const (
+	ModeSelect Mode = iota
+	ModeEdit
+)
+
+// TextInput 由平台层实现：弹出原生输入框，支持中文 IME。
+type TextInput interface {
+	Ask(prompt, initial string, onDone func(text string))
+}
+
+type App struct {
+	Screen  *core.Image // 虚拟桌面截图
+	OriginX int         // 虚拟桌面原点（多显示器可能为负）
+	OriginY int
+	DPI     float64
+
+	Mode     Mode
+	Sel      core.Rect // 选区（屏幕图像坐标）
+	DragFrom core.Pt
+	DragTo   core.Pt
+	Dragging bool
+	HasSel   bool
+
+	Layer *core.Image // 标注层
+	Src   *core.Image // 选区原图（马赛克取样）
+	Items []core.Item
+	Redo  []core.Item
+
+	NumberN int
+
+	Tool     core.Tool
+	Color    core.Color
+	Width    float64
+	Pressure bool
+	PS       core.PressureSettings
+	// PenSource 是当前压感链路，显示在 HUD 和笔尖旁，方便确认走的 WinTab 还是 Windows Ink。
+	PenSource string
+
+	stroke     *core.Stroke
+	mask       *core.Mask
+	curItem    *core.Item
+	widthDrag  bool
+	pressDrag  bool
+
+	TextR  core.TextRenderer
+	TextIn TextInput
+
+	Hover       ui.Hit
+	Toolbar     ui.Toolbar
+	ShowToolbar bool
+	Cursor      core.Pt
+	PenActive   bool
+	LastPressure float64
+	Message     string
+
+	OnDone   func(img *image.RGBA)
+	OnCancel func()
+	OnCopy   func(img *image.RGBA)
+	OnPin    func(img *image.RGBA)
+	OnSave   func(img *image.RGBA)
+	OnText   func(prompt, initial string, onDone func(string))
+
+	// 增量渲染：Out 指向窗口后台缓冲，Base 是只压暗一点点的底图，
+	// Program 是工具条的离屏缓存，dirty 记录待重绘区域。
+	Out     *core.Image
+	Base    *core.Image
+	Program *core.Image
+	progX   int
+	progY   int
+	tbDirty bool
+	dirty   core.Rect
+
+	preDrag  *core.Image // 拖动标注前标注层的副本
+	dragBox  core.Rect
+	magBox   core.Rect
+	cursorBox core.Rect
+	hudBox   core.Rect
+	shadow   *core.Image // 工具条投影缓存（尺寸不变时复用）
+	shadowW  int
+	shadowH  int
+}
+
+// TraceEnter / TraceLog 由 Windows 后端注入（--trace 时打开），未注入时为零开销。
+var (
+	TraceEnter func(string) func()
+	TraceLog   func(string, ...any)
+)
+
+func enterPhase(name string) func() {
+	if TraceEnter == nil {
+		return func() {}
+	}
+	return TraceEnter(name)
+}
+
+func logPhase(format string, args ...any) {
+	if TraceLog != nil {
+		TraceLog(format, args...)
+	}
+}
+
+func New(screen *core.Image, originX, originY int, dpi float64) *App {
+	a := &App{
+		Screen:      screen,
+		OriginX:     originX,
+		OriginY:     originY,
+		DPI:         dpi,
+		Mode:        ModeSelect,
+		Tool:        core.ToolPen,
+		Color:       core.Palette[0],
+		Width:       defaultWidth(),
+		Pressure:    true,
+		PS:          core.DefaultPressureSettings(),
+		NumberN:     1,
+		Toolbar:     ui.Toolbar{Theme: ui.DarkTheme()},
+		ShowToolbar: false,
+		PenSource:   "Ink",
+	}
+	return a
+}
+
+func (a *App) Scale() float64 {
+	if a.DPI <= 0 {
+		return 1
+	}
+	return a.DPI / 96
+}
+
+func nowMillis() int64 { return time.Now().UnixNano() / int64(time.Millisecond) }
+
+// View 生成工具条绘制所需的只读状态。
+func (a *App) View() ui.ViewState {
+	brush := ""
+	if a.Tool.IsBrush() {
+		brush = core.Preset(a.Tool.BrushKind()).Name
+	}
+	return ui.ViewState{
+		Tool:         a.Tool,
+		Color:        a.Color,
+		Width:        a.Width,
+		Pressure:     a.Pressure,
+		CanUndo:      len(a.Items) > 0,
+		CanRedo:      len(a.Redo) > 0,
+		IsPen:        a.PenActive,
+		LastPressure: a.LastPressure,
+		PenSource:    a.PenSource,
+		BrushName:    brush,
+		DPI:          a.Scale(),
+	}
+}
+
+// UpdateToolbar 依据选区重新定位工具条：优先选区下方，其次上方，最后选区内部。
+func (a *App) UpdateToolbar() {
+	old := a.progRect()
+	if a.Mode != ModeEdit || a.Sel.Empty() {
+		a.ShowToolbar = false
+		a.tbDirty = false
+		a.Program = nil
+		a.Invalidate(old)
+		return
+	}
+	a.Toolbar.Layout(0, 0, a.View())
+	w := a.Toolbar.Bounds.W
+	h := a.Toolbar.Bounds.H
+	s := a.Scale()
+	gap := int(12 * s)
+
+	x := a.Sel.X + (a.Sel.W-w)/2
+	x = clampInt(x, 8, a.Screen.W-w-8)
+	y := a.Sel.Bottom() + gap
+	if y+h > a.Screen.H-8 {
+		y = a.Sel.Y - h - gap
+	}
+	if y < 8 {
+		y = a.Sel.Bottom() - h - gap
+	}
+	if y < 8 {
+		y = a.Sel.Bottom() - h
+	}
+	a.Toolbar.Layout(x, y, a.View())
+	a.ShowToolbar = true
+	a.tbDirty = true
+	a.Invalidate(old)
+	a.Invalidate(a.progRect())
+}
+
+// ---------- 指针输入 ----------
+
+func (a *App) PointerDown(p core.Pt, pressure float64, isPen bool) {
+	done := enterPhase("PointerDown")
+	defer done()
+	a.PenActive = isPen
+	if isPen {
+		a.LastPressure = pressure
+	}
+	a.Cursor = p
+	a.SetMessage("")
+	a.invalidateCursor()
+
+	if a.Mode == ModeSelect || !a.HasSel {
+		a.Mode = ModeSelect
+		a.DragFrom = p
+		a.DragTo = p
+		a.Dragging = true
+		return
+	}
+
+	if a.ShowToolbar && a.Toolbar.Inside(int(p.X), int(p.Y)) {
+		a.clickToolbar(a.Toolbar.At(int(p.X), int(p.Y)), p)
+		return
+	}
+
+	if !a.Sel.Contains(int(p.X), int(p.Y)) {
+		a.Mode = ModeSelect
+		a.HasSel = false
+		a.magBox = core.Rect{}
+		a.cursorBox = core.Rect{}
+		a.DragFrom = p
+		a.DragTo = p
+		a.Dragging = true
+		return
+	}
+
+	a.beginAnnotation(p, pressure, isPen)
+}
+
+func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
+	done := enterPhase("PointerMove")
+	defer done()
+	// 放大镜和笔头预览会移动，先把它们上次占的地方标记为脏
+	a.Invalidate(a.magBox)
+	a.Invalidate(a.cursorBox)
+	a.magBox = core.Rect{}
+	a.cursorBox = core.Rect{}
+
+	if isPen {
+		a.PenActive = true
+		a.LastPressure = pressure
+	}
+	a.Cursor = p
+
+	if a.Dragging {
+		old := normalizeRect(a.DragFrom, a.DragTo).Expand(int(80 * a.Scale()))
+		a.DragTo = p
+		nb := normalizeRect(a.DragFrom, a.DragTo).Expand(int(80 * a.Scale()))
+		a.Invalidate(old)
+		a.Invalidate(nb)
+		return
+	}
+	if a.widthDrag {
+		a.Width = a.widthFromX(float64(a.Toolbar.WidthRow().X), float64(a.Toolbar.WidthRow().W))
+		a.toolbarChanged()
+		return
+	}
+	if a.ShowToolbar {
+		x, y := int(p.X), int(p.Y)
+		nh := ui.Hit{Kind: ui.HitNone}
+		if a.Toolbar.Inside(x, y) {
+			nh = a.Toolbar.At(x, y)
+		}
+		if nh.Kind != a.Hover.Kind || nh.Tool != a.Hover.Tool || nh.Color != a.Hover.Color {
+			a.Hover = nh
+			a.tbDirty = true
+			a.Invalidate(a.progRect())
+		}
+	}
+	if a.stroke != nil {
+		loc := a.toLocal(p)
+		d := enterPhase("stroke.Move")
+		if dirty := a.stroke.Move(loc, pressure, nowMillis()); !dirty.Empty() {
+			a.Invalidate(dirty.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		}
+		d()
+		if a.stroke.LastSteps > 120 {
+			logPhase("steps=%d dirty=%v", a.stroke.LastSteps, a.dirty)
+		}
+		a.appendStrokePoint(loc, a.stroke.LastDiameter())
+		return
+	}
+	if a.curItem != nil && a.curItem.Tool.NeedsDrag() {
+		a.updateDragItem(p)
+	}
+}
+
+func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
+	done := enterPhase("PointerUp")
+	defer done()
+	a.Cursor = p
+	a.invalidateCursor()
+	if a.widthDrag {
+		a.widthDrag = false
+		a.saveWidth()
+		return
+	}
+	if a.Dragging {
+		a.Dragging = false
+		r := normalizeRect(a.DragFrom, a.DragTo)
+		if r.W >= 4 && r.H >= 4 {
+			a.Sel = r
+			a.HasSel = true
+			a.Mode = ModeEdit
+			a.magBox = core.Rect{}
+			a.resetLayer()
+			a.UpdateToolbar()
+		}
+		return
+	}
+	if a.stroke != nil {
+		// 笔迹是增量写进标注层的，收笔只需补最后一段，不必重放全部历史
+		if dirty := a.stroke.End(core.PtPtr(a.toLocal(p)), pressure, nowMillis()); !dirty.Empty() {
+			a.Invalidate(dirty.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		}
+		if a.curItem != nil && len(a.curItem.Points) > 0 {
+			a.Items = append(a.Items, *a.curItem)
+			a.Redo = nil
+		}
+		a.stroke = nil
+		a.curItem = nil
+		a.preDrag = nil
+		a.cursorBox = core.Rect{}
+		return
+	}
+	if a.curItem != nil {
+		if a.curItem.Tool == core.ToolSelect {
+			dx := a.curItem.End.X - a.curItem.Start.X
+			dy := a.curItem.End.Y - a.curItem.Start.Y
+			if absF(dx) > 1 || absF(dy) > 1 {
+				for i := range a.Items {
+					a.Items[i].Translate(dx, dy)
+				}
+			}
+			// 标注层已在拖动中整体平移，无需重建
+			a.curItem = nil
+			a.preDrag = nil
+			a.dragBox = core.Rect{}
+			return
+		}
+		if a.curItem.Tool.NeedsDrag() {
+			a.updateDragItem(p)
+		}
+		if a.validCurItem() {
+			a.Items = append(a.Items, *a.curItem)
+			canvasInvalidate := core.ItemBounds(a.curItem, a.TextR).Add(a.Sel.X, a.Sel.Y, 0, 0)
+			a.Invalidate(canvasInvalidate)
+			a.Redo = nil
+		} else if a.preDrag != nil && !a.dragBox.Empty() {
+			// 拖得太小，把试画的痕迹擦掉
+			a.Layer.CopyRectFrom(a.preDrag, a.dragBox)
+			a.Invalidate(a.dragBox.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		}
+		a.curItem = nil
+		a.preDrag = nil
+		a.dragBox = core.Rect{}
+	}
+}
+
+// toolbarChanged 在笔宽变化时只重建工具条缓存，避免整页重排开销。
+func (a *App) toolbarChanged() {
+	a.tbDirty = true
+	a.Invalidate(a.progRect())
+}
+
+func (a *App) toLocal(p core.Pt) core.Pt {
+	return core.Pt{X: p.X - float64(a.Sel.X), Y: p.Y - float64(a.Sel.Y)}
+}
+
+func (a *App) resetLayer() {
+	a.Sel = a.Sel.Intersect(core.Rect{0, 0, a.Screen.W, a.Screen.H})
+	a.Layer = core.NewImage(a.Sel.W, a.Sel.H)
+	a.mask = core.NewMask(a.Sel.W, a.Sel.H)
+	a.Src = a.Screen.SubImage(a.Sel)
+	a.Items = nil
+	a.Redo = nil
+	a.NumberN = 1
+}
+
+func (a *App) rebuild() {
+	if a.Layer == nil || a.Layer.W != a.Sel.W || a.Layer.H != a.Sel.H {
+		a.Layer = core.NewImage(a.Sel.W, a.Sel.H)
+	}
+	a.Layer.Clear()
+	if a.Src == nil || a.Src.W != a.Sel.W || a.Src.H != a.Sel.H {
+		a.Src = a.Screen.SubImage(a.Sel)
+	}
+	for i := range a.Items {
+		core.RenderItem(&a.Items[i], a.Layer, a.Src, a.TextR)
+	}
+	a.dragBox = core.Rect{}
+	a.InvalidateAll()
+}
+
+func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
+	done := enterPhase("beginAnnotation")
+	defer done()
+	loc := a.toLocal(p)
+	switch a.Tool {
+	case core.ToolSelect:
+		a.curItem = &core.Item{Tool: core.ToolSelect, Start: loc, End: loc}
+		a.preDrag = a.Layer.Clone()
+		a.dragBox = core.Rect{}
+	case core.ToolNumber:
+		item := core.Item{
+			Tool:     core.ToolNumber,
+			Start:    loc,
+			End:      loc,
+			Color:    a.Color,
+			Width:    a.Width,
+			FontSize: a.numberSize(),
+			Number:   a.numberNext(),
+		}
+		a.Items = append(a.Items, item)
+		a.Redo = nil
+		it := &a.Items[len(a.Items)-1]
+		core.RenderItem(it, a.Layer, a.Src, a.TextR)
+		a.Invalidate(core.ItemBounds(it, a.TextR).Add(a.Sel.X, a.Sel.Y, 0, 0))
+		a.NumberN = a.numberNext()
+	case core.ToolText:
+		loc2 := loc
+		if a.OnText != nil {
+			a.OnText("文字", "", func(s string) {
+				if s == "" {
+					return
+				}
+				a.Items = append(a.Items, core.Item{
+					Tool:     core.ToolText,
+					Start:    loc2,
+					End:      loc2,
+					Color:    a.Color,
+					Width:    a.Width,
+					Text:     s,
+					FontSize: a.textSize(),
+				})
+				a.Redo = nil
+				it := &a.Items[len(a.Items)-1]
+				core.RenderItem(it, a.Layer, a.Src, a.TextR)
+				a.Invalidate(core.ItemBounds(it, a.TextR).Add(a.Sel.X, a.Sel.Y, 0, 0))
+			})
+		}
+	case core.ToolPen, core.ToolPencil, core.ToolAirbrush, core.ToolMarker, core.ToolWatercolor, core.ToolFineliner:
+		item := &core.Item{
+			Tool:  a.Tool,
+			Start: loc,
+			End:   loc,
+			Color: a.Color,
+			Width: a.Width,
+			Brush: a.Tool.BrushKind(),
+			Seed:  rand.Uint32(),
+		}
+		a.curItem = item
+		if a.mask == nil || a.mask.W != a.Sel.W || a.mask.H != a.Sel.H {
+			a.mask = core.NewMask(a.Sel.W, a.Sel.H)
+		}
+		a.mask.Reset(a.Sel.W, a.Sel.H)
+		a.stroke = core.NewStroke(a.mask, a.Layer, 0, 0, a.Tool.BrushKind(), a.Color, a.Width, a.pressureSettings(), item.Seed)
+		d := enterPhase("stroke.Begin")
+		if beginDirty := a.stroke.Begin(loc, pressure, nowMillis()); !beginDirty.Empty() {
+			a.Invalidate(beginDirty.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		}
+		d()
+		logPhase("brush begin steps=%d", a.stroke.LastSteps)
+		item.Points = append(item.Points, loc)
+		item.Widths = append(item.Widths, a.stroke.LastDiameter())
+	case core.ToolEraser:
+		a.curItem = &core.Item{Tool: core.ToolEraser, Start: loc, End: loc}
+		a.eraseAt(loc)
+	case core.ToolHighlight, core.ToolMosaic, core.ToolRect, core.ToolEllipse, core.ToolArrow:
+		a.curItem = &core.Item{
+			Tool:  a.Tool,
+			Start: loc,
+			End:   loc,
+			Color: a.Color,
+			Width: a.Width,
+		}
+		// 拖动前留一份标注层快照，之后只恢复被改动的小块
+		a.preDrag = a.Layer.Clone()
+		a.dragBox = core.Rect{}
+	}
+}
+
+// numberNext 返回下一个序号：始终取"现有最大编号 + 1"，撤销/删除后不会跳号。
+// 对齐标准 123 序号标记的递增规则。
+func (a *App) numberNext() int {
+	maxN := 0
+	for i := range a.Items {
+		if a.Items[i].Tool == core.ToolNumber && a.Items[i].Number > maxN {
+			maxN = a.Items[i].Number
+		}
+	}
+	n := maxN + 1
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+func (a *App) pressureSettings() core.PressureSettings {
+	ps := a.PS
+	if !a.Pressure {
+		ps.Enabled = false
+	}
+	return ps
+}
+
+func (a *App) appendStrokePoint(loc core.Pt, width float64) {
+	if a.curItem == nil {
+		return
+	}
+	// 稳定器已经做过坐标平滑，这里只记录最终落点
+	if n := len(a.curItem.Points); n > 0 {
+		last := a.curItem.Points[n-1]
+		if last.Dist(loc) < 0.4 {
+			return
+		}
+	}
+	a.curItem.Points = append(a.curItem.Points, loc)
+	a.curItem.Widths = append(a.curItem.Widths, width)
+}
+
+func (a *App) updateDragItem(p core.Pt) {
+	if a.curItem == nil {
+		return
+	}
+	loc := a.toLocal(p)
+	switch a.curItem.Tool {
+	case core.ToolEraser:
+		a.curItem.Points = append(a.curItem.Points, loc)
+		a.eraseAt(loc)
+	case core.ToolSelect:
+		a.curItem.End = loc
+		if a.preDrag != nil {
+			dx := int(loc.X - a.curItem.Start.X)
+			dy := int(loc.Y - a.curItem.Start.Y)
+			a.Layer.Clear()
+			a.Layer.CopyFrom(a.preDrag, a.Layer.Bounds(), dx, dy)
+		}
+		a.InvalidateAll()
+	default:
+		a.curItem.End = loc
+		// 只把上一次图元占的矩形还原，再重画当前图元
+		if a.preDrag != nil && !a.dragBox.Empty() {
+			a.Layer.CopyRectFrom(a.preDrag, a.dragBox)
+			a.Invalidate(a.dragBox.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		}
+		core.RenderItem(a.curItem, a.Layer, a.Src, a.TextR)
+		nb := core.ItemBounds(a.curItem, a.TextR).Intersect(a.Layer.Bounds())
+		a.dragBox = nb
+		a.Invalidate(nb.Add(a.Sel.X, a.Sel.Y, 0, 0))
+	}
+}
+
+func (a *App) eraseAt(loc core.Pt) {
+	hit := -1
+	for i := len(a.Items) - 1; i >= 0; i-- {
+		if core.HitItem(&a.Items[i], loc, a.Width/2+2) {
+			hit = i
+			break
+		}
+	}
+	if hit >= 0 {
+		a.Items = append(a.Items[:hit], a.Items[hit+1:]...)
+		a.rebuild()
+	}
+}
+
+func (a *App) validCurItem() bool {
+	if a.curItem == nil {
+		return false
+	}
+	switch a.curItem.Tool {
+	case core.ToolRect, core.ToolEllipse, core.ToolArrow, core.ToolHighlight, core.ToolMosaic:
+		r := normalizeRect(a.curItem.Start, a.curItem.End)
+		return r.W >= 3 && r.H >= 3
+	case core.ToolSelect, core.ToolEraser:
+		return false
+	}
+	return true
+}
+
+func (a *App) numberSize() float64 { return 14 + a.Width*0.8 }
+func (a *App) textSize() float64   { return 14 + a.Width*1.1 }
+
+// ---------- 工具条动作 ----------
+
+func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
+	switch h.Kind {
+	case ui.HitTool:
+		a.Tool = h.Tool
+	case ui.HitColor:
+		a.Color = h.Color
+	case ui.HitUndo:
+		a.Undo()
+	case ui.HitRedo:
+		a.RedoLast()
+	case ui.HitCopy:
+		if a.OnCopy != nil {
+			a.OnCopy(a.Export())
+		}
+	case ui.HitSave:
+		if a.OnSave != nil {
+			a.OnSave(a.Export())
+		}
+	case ui.HitPin:
+		if a.OnPin != nil {
+			a.OnPin(a.Export())
+		}
+	case ui.HitCancel:
+		if a.OnCancel != nil {
+			a.OnCancel()
+		}
+	case ui.HitDone:
+		if a.OnDone != nil {
+			a.OnDone(a.Export())
+		}
+	case ui.HitPressure:
+		a.Pressure = !a.Pressure
+	case ui.HitWidth:
+		a.widthDrag = true
+		a.Width = a.widthFromX(float64(h.Rect.X), float64(h.Rect.W))
+		a.saveWidth()
+	case ui.HitPalette:
+		a.SetMessage("色板：点击第二行圆点切换颜色")
+	}
+	a.UpdateToolbar()
+}
+
+// widthFromX 把滑块横向位置映射到 1..60 px。
+func (a *App) widthFromX(rowX, rowW float64) float64 {
+	if rowW <= 0 {
+		return a.Width
+	}
+	frac := (a.Cursor.X - rowX - 10*a.Scale()) / (rowW - 20*a.Scale())
+	frac = clampF(frac, 0, 1)
+	return 1 + frac*59
+}
+
+// ---------- 撤销 / 重做 ----------
+
+func (a *App) Undo() {
+	if len(a.Items) == 0 {
+		return
+	}
+	last := a.Items[len(a.Items)-1]
+	a.Items = a.Items[:len(a.Items)-1]
+	a.Redo = append(a.Redo, last)
+	a.rebuild()
+}
+
+func (a *App) RedoLast() {
+	if len(a.Redo) == 0 {
+		return
+	}
+	last := a.Redo[len(a.Redo)-1]
+	a.Redo = a.Redo[:len(a.Redo)-1]
+	a.Items = append(a.Items, last)
+	a.rebuild()
+}
+
+// ---------- 键盘 ----------
+
+func (a *App) KeyTool(b byte) bool {
+	for _, t := range core.ToolOrder {
+		if t.Shortcut() == b {
+			a.Tool = t
+			a.UpdateToolbar()
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) KeyWidth(delta float64) {
+	a.Width = clampF(a.Width+delta, 1, 60)
+	a.saveWidth()
+	a.UpdateToolbar()
+}
+
+// ---------- 导出 ----------
+
+func (a *App) Export() *image.RGBA {
+	w, h := a.Sel.W, a.Sel.H
+	out := image.NewRGBA(image.Rect(0, 0, w, h))
+	if w <= 0 || h <= 0 {
+		return out
+	}
+	for y := 0; y < h; y++ {
+		sy := a.Sel.Y + y
+		if sy < 0 || sy >= a.Screen.H {
+			continue
+		}
+		for x := 0; x < w; x++ {
+			sx := a.Sel.X + x
+			if sx < 0 || sx >= a.Screen.W {
+				continue
+			}
+			p := a.Screen.Pix[sy*a.Screen.W+sx]
+			if a.Layer != nil && a.Layer.In(x, y) {
+				sp := a.Layer.Pix[y*a.Layer.W+x]
+				sa := float64(uint8(sp >> 24))
+				if sa > 0 {
+					af := sa / 255
+					sr := float64(uint8(sp>>16))
+					sg := float64(uint8(sp>>8))
+					sb := float64(uint8(sp))
+					dr := float64(uint8(p >> 16))
+					dg := float64(uint8(p >> 8))
+					db := float64(uint8(p))
+					p = 0xFF000000 |
+						uint32(uint8(sr*af+dr*(1-af)))<<16 |
+						uint32(uint8(sg*af+dg*(1-af)))<<8 |
+						uint32(uint8(sb*af+db*(1-af)))
+				}
+			}
+			i := y*out.Stride + x*4
+			out.Pix[i] = uint8((p >> 16) & 0xFF) // R
+			out.Pix[i+1] = uint8((p >> 8) & 0xFF) // G
+			out.Pix[i+2] = uint8(p & 0xFF)        // B
+			out.Pix[i+3] = 0xFF
+		}
+	}
+	return out
+}
+
+func SavePNG(path string, rgb *image.RGBA) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return png.Encode(f, rgb)
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func mini(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// ---------- 输出与增量渲染 ----------
+
+// Prepare 绑定输出位图（窗口后台缓冲）并构建压暗底图。
+func (a *App) Prepare(out *core.Image) {
+	a.Out = out
+	a.ensureBase()
+	a.tbDirty = true
+	a.dirty = out.Bounds()
+}
+
+func (a *App) ensureBase() {
+	if a.Base != nil && a.Base.W == a.Screen.W && a.Base.H == a.Screen.H {
+		return
+	}
+	a.Base = core.NewImage(a.Screen.W, a.Screen.H)
+	a.Base.DimFrom(a.Screen, DimKeepPercent) // 只压暗一点点，不是把桌面抹黑
+	if a.Out != nil {
+		a.dirty = a.Out.Bounds()
+	}
+}
+
+// Invalidate 标记一块需要重绘的区域（屏幕坐标）。
+func (a *App) Invalidate(r core.Rect) {
+	if a.Out == nil || r.Empty() {
+		return
+	}
+	r = r.Intersect(a.Out.Bounds())
+	if r.Empty() {
+		return
+	}
+	if a.dirty.Empty() {
+		a.dirty = r
+	} else {
+		a.dirty = a.dirty.Union(r)
+	}
+}
+
+func (a *App) InvalidateAll() {
+	if a.Out != nil {
+		a.Invalidate(a.Out.Bounds())
+	}
+}
+
+// invalidateCursor 只失效光标、工具条与选区，避免落笔/抬笔时整屏重绘。
+// 4K 屏上一次全屏 composeLayer 实测要 0.3–1 秒，这是"画几笔就卡住"的主要来源。
+func (a *App) invalidateCursor() {
+	a.Invalidate(a.cursorBox)
+	a.Invalidate(a.progRect())
+	if !a.Sel.Empty() {
+		a.Invalidate(a.Sel)
+	}
+}
+
+// SetMessage 更新顶部提示并按需重绘它所在的一小块。
+func (a *App) SetMessage(msg string) {
+	if a.Message == msg {
+		return
+	}
+	a.Invalidate(a.hudBox)
+	a.hudBox = core.Rect{}
+	a.Message = msg
+}
+
+func (a *App) progRect() core.Rect {
+	b := a.Toolbar.Bounds
+	if b.Empty() {
+		return core.Rect{}
+	}
+	m := int(26 * a.Scale())
+	return core.Rect{X: b.X - m, Y: b.Y - m, W: b.W + 2*m, H: b.H + 2*m}
+}
+
+// buildProgram 把整条工具条（含阴影）烤进离屏小图，状态变化时才重建。
+func (a *App) buildProgram() {
+	a.tbDirty = false
+	b := a.Toolbar.Bounds
+	if !a.ShowToolbar || b.Empty() {
+		a.Program = nil
+		return
+	}
+	m := int(26 * a.Scale())
+	a.Program = core.NewImage(b.W+2*m, b.H+2*m)
+	if sh := a.ensureShadow(b.W, b.H, m); sh != nil {
+		a.Program.CopyFrom(sh, sh.Bounds(), 0, 0)
+	}
+	// 按缓存原点重新布局一次，让按钮/色板坐标也落在小图里
+	a.Toolbar.Layout(m, m, a.View())
+	a.Toolbar.SkipShadow = true
+	a.Toolbar.Draw(a.Program, a.View(), a.Hover, a.TextR)
+	a.Toolbar.SkipShadow = false
+	a.Toolbar.Layout(b.X, b.Y, a.View())
+	a.progX, a.progY = b.X-m, b.Y-m
+}
+
+// ensureShadow 只在工具条尺寸变化时重算投影，宽度拖动时直接复用。
+func (a *App) ensureShadow(w, h, margin int) *core.Image {
+	if a.shadow != nil && a.shadowW == w && a.shadowH == h {
+		return a.shadow
+	}
+	im := core.NewImage(w+2*margin, h+2*margin)
+	s := a.Scale()
+	im.DropShadow(core.FRect{X: float64(margin), Y: float64(margin), W: float64(w), H: float64(h)},
+		a.Toolbar.Theme.PanelRadius*s, a.Toolbar.Theme.PanelShadow*s, 150)
+	a.shadow, a.shadowW, a.shadowH = im, w, h
+	return im
+}
+
+// Commit 只重绘脏区，返回本次真正更新过的矩形，供窗口做局部 BitBlt。
+func (a *App) Commit() core.Rect {
+	if a.Out == nil {
+		return core.Rect{}
+	}
+	done := enterPhase("Commit")
+	defer done()
+	a.ensureBase()
+	if a.tbDirty {
+		d := enterPhase("buildProgram")
+		a.buildProgram()
+		d()
+	}
+	r := a.dirty
+	a.dirty = core.Rect{}
+	if r.Empty() {
+		return r
+	}
+	r = r.Intersect(a.Out.Bounds())
+	if r.Empty() {
+		return r
+	}
+	a.Out.Clip = r
+	a.Out.CopyFrom(a.Base, r, r.X, r.Y)
+
+	// 可见选区：拖动中是临时框，编辑模式是已确认的选区
+	sr := a.Sel
+	if a.Dragging {
+		sr = normalizeRect(a.DragFrom, a.DragTo)
+	}
+	if !sr.Empty() {
+		if s := r.Intersect(sr); !s.Empty() {
+			a.Out.CopyFrom(a.Screen, s, s.X, s.Y)
+			if a.Mode == ModeEdit && a.Layer != nil {
+				d := enterPhase("composeLayer")
+				a.composeLayer(s, sr)
+				d()
+			}
+		}
+		a.drawFrame(r, sr)
+		a.drawSizeLabel(r, sr)
+	}
+
+	if a.ShowToolbar && a.Program != nil {
+		a.blendProgram(r)
+	}
+
+	if a.Mode == ModeSelect {
+		a.drawMagnifier(r)
+		a.drawHUD(r)
+	} else {
+		a.drawHUD(r)
+		a.drawMoveGuide(r)
+		a.drawCursor(r)
+		// 笔尖预览是直接画在输出缓冲上的，必须并进本次要 blit 的区域，
+		// 否则它留在缓冲里，会在下一次局部刷新时被带到屏幕上，看起来像笔迹残留。
+		if !a.cursorBox.Empty() {
+			r = r.Union(a.cursorBox)
+		}
+	}
+	a.Out.Clip = core.Rect{}
+	return r
+}
+
+// composeLayer 把标注层与选区原图做一次整数 alpha 合成，只处理脏区内的像素。
+func (a *App) composeLayer(s core.Rect, sel core.Rect) {
+	out := a.Out
+	ox := s.X - sel.X
+	oy := s.Y - sel.Y
+	for y := 0; y < s.H; y++ {
+		ly := oy + y
+		if ly < 0 || ly >= a.Layer.H {
+			continue
+		}
+		src := ly*a.Layer.W + ox
+		dstRow := (s.Y+y)*out.W + s.X
+		for x := 0; x < s.W; x++ {
+			sp := a.Layer.Pix[src+x]
+			sa := sp >> 24
+			if sa == 0 {
+				continue
+			}
+			i := dstRow + x
+			if sa == 255 {
+				out.Pix[i] = sp
+				continue
+			}
+			dp := out.Pix[i]
+			inv := 255 - sa
+			rr := (uint32(sp>>16&0xFF)*sa + uint32(dp>>16&0xFF)*inv) / 255
+			gg := (uint32(sp>>8&0xFF)*sa + uint32(dp>>8&0xFF)*inv) / 255
+			bb := (uint32(sp&0xFF)*sa + uint32(dp&0xFF)*inv) / 255
+			out.Pix[i] = 0xFF000000 | rr<<16 | gg<<8 | bb
+		}
+	}
+}
+
+func (a *App) blendProgram(r core.Rect) {
+	pr := core.Rect{X: a.progX, Y: a.progY, W: a.Program.W, H: a.Program.H}
+	s := r.Intersect(pr)
+	if s.Empty() {
+		return
+	}
+	out := a.Out
+	for y := 0; y < s.H; y++ {
+		py := s.Y - a.progY + y
+		src := py*a.Program.W + (s.X - a.progX)
+		dstRow := (s.Y+y)*out.W + s.X
+		for x := 0; x < s.W; x++ {
+			sp := a.Program.Pix[src+x]
+			sa := sp >> 24
+			if sa == 0 {
+				continue
+			}
+			i := dstRow + x
+			if sa == 255 {
+				out.Pix[i] = sp
+				continue
+			}
+			dp := out.Pix[i]
+			inv := 255 - sa
+			rr := (uint32(sp>>16&0xFF)*sa + uint32(dp>>16&0xFF)*inv) / 255
+			gg := (uint32(sp>>8&0xFF)*sa + uint32(dp>>8&0xFF)*inv) / 255
+			bb := (uint32(sp&0xFF)*sa + uint32(dp&0xFF)*inv) / 255
+			out.Pix[i] = 0xFF000000 | rr<<16 | gg<<8 | bb
+		}
+	}
+}
+
+// Render 一次性全量绘制，供自检和导出预览使用。
+func (a *App) Render(dst *core.Image) {
+	if !dst.Valid() {
+		return
+	}
+	old := a.Out
+	a.Out = dst
+	a.ensureBase()
+	a.tbDirty = true
+	a.dirty = dst.Bounds()
+	a.Commit()
+	a.Out = old
+}
+
+func (a *App) drawFrame(r core.Rect, sel core.Rect) {
+	if sel.Empty() {
+		return
+	}
+	s := a.Scale()
+	c := core.RGB(58, 140, 255)
+	a.Out.StrokeRoundRectF(core.FRect{float64(sel.X) + 0.5, float64(sel.Y) + 0.5, float64(sel.W) - 1, float64(sel.H) - 1}, 0, 1.5*s, c)
+	hs := 3.5 * s
+	for _, p := range []core.Pt{
+		{float64(sel.X), float64(sel.Y)},
+		{float64(sel.X + sel.W), float64(sel.Y)},
+		{float64(sel.X), float64(sel.Y + sel.H)},
+		{float64(sel.X + sel.W), float64(sel.Y + sel.H)},
+	} {
+		a.Out.FillCircle(p.X, p.Y, hs, c)
+	}
+}
+
+func (a *App) drawSizeLabel(r core.Rect, sel core.Rect) {
+	if a.TextR == nil || sel.Empty() {
+		return
+	}
+	s := a.Scale()
+	label := itoa(sel.W) + " × " + itoa(sel.H)
+	img := a.TextR.Render(label, 12*s, true, core.RGB(255, 255, 255))
+	if !img.Valid() {
+		return
+	}
+	pad := int(5 * s)
+	x := sel.X
+	y := sel.Y - img.H - pad*3
+	if y < 4 {
+		y = sel.Y + pad
+	}
+	a.Out.FillRoundRectF(core.FRect{float64(x), float64(y), float64(img.W + pad*2), float64(img.H + pad*2)}, 5*s,
+		core.RGBA(20, 22, 26, 220))
+	a.Out.Draw(img, x+pad, y+pad)
+}
+
+func (a *App) drawHUD(r core.Rect) {
+	msg := a.Message
+	if msg == "" && a.Mode == ModeSelect && !a.Dragging {
+		msg = "拖拽选择截图区域    ·    Esc 退出"
+		if a.PenSource != "" {
+			msg += "    ·    压感 " + a.PenSource
+		}
+	}
+	if msg == "" || a.TextR == nil {
+		return
+	}
+	s := a.Scale()
+	img := a.TextR.Render(msg, 13*s, false, core.RGB(230, 234, 240))
+	if !img.Valid() {
+		return
+	}
+	x := (a.Out.W - img.W) / 2
+	y := int(48 * s)
+	pad := int(12 * s)
+	a.hudBox = core.Rect{X: x - pad, Y: y - pad, W: img.W + pad*2, H: img.H + pad*2}
+	a.Out.FillRoundRectF(core.FRect{float64(x - pad), float64(y - pad), float64(img.W + pad*2), float64(img.H + pad*2)}, 10*s,
+		core.RGBA(18, 20, 24, 210))
+	a.Out.Draw(img, x, y)
+}
+
+func (a *App) drawMagnifier(r core.Rect) {
+	if a.Screen == nil || a.TextR == nil || a.Mode != ModeSelect {
+		return
+	}
+	cx, cy := int(a.Cursor.X), int(a.Cursor.Y)
+	if cx < 1 || cy < 1 || cx >= a.Screen.W-1 || cy >= a.Screen.H-1 {
+		a.magBox = core.Rect{}
+		return
+	}
+	s := a.Scale()
+	size := int(96 * s)
+	if size < 48 {
+		size = 48
+	}
+	zoom := 8
+	x := cx + int(20*s)
+	y := cy + int(20*s)
+	if x+size+8 > a.Out.W {
+		x = cx - size - int(20*s)
+	}
+	if y+size+40 > a.Out.H {
+		y = cy - size - int(30*s)
+	}
+	if x < 4 {
+		x = 4
+	}
+	if y < 4 {
+		y = 4
+	}
+	a.magBox = core.Rect{X: x - 4, Y: y - 4, W: size + 8, H: size + 44}
+	half := size / 2
+	dst := a.Out
+	dst.FillRoundRectF(core.FRect{float64(x - 2), float64(y - 2), float64(size + 4), float64(size + 4)}, 8*s, core.RGBA(20, 22, 26, 235))
+	// 采样循环必须自己裁到脏区，避免写到脏区之外
+	bx0 := maxInt(x, r.X)
+	bx1 := mini(x+size, r.Right())
+	by0 := maxInt(y, r.Y)
+	by1 := mini(y+size, r.Bottom())
+	for py := by0; py < by1; py++ {
+		for px := bx0; px < bx1; px++ {
+			sx := cx + (px-x-half)/zoom
+			sy := cy + (py-y-half)/zoom
+			dst.Set(px, py, a.Screen.At(sx, sy))
+		}
+	}
+	dst.StrokeRoundRectF(core.FRect{X: float64(x), Y: float64(y), W: float64(size), H: float64(size)}, 8*s, 1*s, core.RGBA(255, 255, 255, 60))
+	tick := int(7 * s)
+	dst.StrokeSegment(core.Pt{X: float64(x + half), Y: float64(y + half - tick)}, core.Pt{X: float64(x + half), Y: float64(y + half + tick)}, 1*s, core.RGB(58, 140, 255))
+	dst.StrokeSegment(core.Pt{X: float64(x + half - tick), Y: float64(y + half)}, core.Pt{X: float64(x + half + tick), Y: float64(y + half)}, 1*s, core.RGB(58, 140, 255))
+	if a.TextR != nil {
+		c := a.Screen.At(cx, cy)
+		label := "#" + hex2(c.R) + hex2(c.G) + hex2(c.B)
+		img := a.TextR.Render(label, 11*s, false, core.RGB(220, 225, 232))
+		dst.Draw(img, x+(size-img.W)/2, y+size+int(6*s))
+	}
+}
+
+// drawMoveGuide 移动工具拖动时给一条参考线，松手后整层标注按该位移平移。
+func (a *App) drawMoveGuide(r core.Rect) {
+	if a.curItem == nil || a.curItem.Tool != core.ToolSelect {
+		return
+	}
+	from := core.Pt{X: a.curItem.Start.X + float64(a.Sel.X), Y: a.curItem.Start.Y + float64(a.Sel.Y)}
+	to := core.Pt{X: a.curItem.End.X + float64(a.Sel.X), Y: a.curItem.End.Y + float64(a.Sel.Y)}
+	a.Out.StrokeSegment(from, to, 1.5*a.Scale(), core.RGB(58, 140, 255))
+	a.Out.FillCircle(from.X, from.Y, 3*a.Scale(), core.RGB(58, 140, 255))
+	if a.TextR != nil {
+		dx := itoa(int(a.curItem.End.X - a.curItem.Start.X))
+		dy := itoa(int(a.curItem.End.Y - a.curItem.Start.Y))
+		img := a.TextR.Render("Δ "+dx+", "+dy, 11*a.Scale(), false, core.RGB(200, 220, 255))
+		a.Out.Draw(img, int(to.X)+8, int(to.Y)-img.H)
+	}
+}
+
+func (a *App) drawCursor(r core.Rect) {
+	if !a.PenActive || a.Mode != ModeEdit || !a.Tool.IsBrush() {
+		a.cursorBox = core.Rect{}
+		return
+	}
+	if !a.Sel.Contains(int(a.Cursor.X), int(a.Cursor.Y)) {
+		a.cursorBox = core.Rect{}
+		return
+	}
+	rad := a.Width / 2
+	if a.Pressure {
+		rad = core.Preset(a.Tool.BrushKind()).SizeForPressure(a.LastPressure, a.Width) / 2
+	}
+	rad = maxF(rad, 3)
+	a.cursorBox = core.Rect{
+		X: int(a.Cursor.X - rad - 3), Y: int(a.Cursor.Y - rad - 3),
+		W: int(rad*2) + 8, H: int(rad*2) + 8,
+	}
+	a.Out.StrokeCircle(a.Cursor.X, a.Cursor.Y, rad, 1, core.RGBA(255, 255, 255, 190))
+	a.Out.StrokeCircle(a.Cursor.X, a.Cursor.Y, rad+1, 1, core.RGBA(0, 0, 0, 90))
+}
+
+func hex2(v uint8) string {
+	const h = "0123456789ABCDEF"
+	return string([]byte{h[v>>4], h[v&0xF]})
+}
+
+func itoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [12]byte
+	i := len(buf)
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+func normalizeRect(a, b core.Pt) core.Rect {
+	return core.FRect{
+		X: minF(a.X, b.X),
+		Y: minF(a.Y, b.Y),
+		W: absF(a.X - b.X),
+		H: absF(a.Y - b.Y),
+	}.ToRect()
+}
+
+func absF(v float64) float64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+func minF(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+func maxF(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+func clampF(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+func clampInt(v, lo, hi int) int {
+	if hi < lo {
+		hi = lo
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}

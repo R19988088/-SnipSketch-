@@ -1,0 +1,53 @@
+package core
+
+import (
+	"math"
+	"testing"
+	"time"
+)
+
+// 大跳跃曾经让一次 Move 盖几千个章、几千万像素，消息队列直接卡死。
+// 这里用极端坐标守住"单事件像素预算"。
+func TestHugeJumpStaysCheap(t *testing.T) {
+	m := NewMask(1920, 1080)
+	dst := NewImage(1920, 1080)
+	s := NewStroke(m, dst, 0, 0, BrushInk, RGBA(255, 0, 0, 255), 40, DefaultPressureSettings(), 7)
+	s.Begin(Pt{0, 0}, 1, 0)
+
+	start := time.Now()
+	s.Move(Pt{5000, 5000}, 1, 10)
+	elapsed := time.Since(start)
+	if elapsed > 30*time.Millisecond {
+		t.Fatalf("一次大跳跃耗时 %v，超过预算", elapsed)
+	}
+	if m.Cov[0] == 0 {
+		t.Fatal("落笔点应该被画上")
+	}
+}
+
+// NaN/Inf 坐标或压力不能进循环，也不能 panic。
+func TestNonFiniteInputIsIgnored(t *testing.T) {
+	m := NewMask(64, 64)
+	s := NewStroke(m, NewImage(64, 64), 0, 0, BrushPencil, RGBA(0, 0, 0, 255), 10, DefaultPressureSettings(), 1)
+	s.Begin(Pt{10, 10}, 1, 0)
+	s.Move(Pt{math.NaN(), 10}, 0.5, 5)
+	s.Move(Pt{math.Inf(1), math.Inf(-1)}, math.NaN(), 6)
+	s.Move(Pt{20, 20}, math.Inf(1), 7)
+	s.End(nil, 0, 8)
+}
+
+// 正常移动仍然要连续，不能因为限步而断线。
+func TestNormalStrokeStaysContinuous(t *testing.T) {
+	m := NewMask(256, 64)
+	s := NewStroke(m, NewImage(256, 64), 0, 0, BrushInk, RGBA(0, 0, 0, 255), 6, DefaultPressureSettings(), 3)
+	s.Begin(Pt{10, 32}, 0.5, 0)
+	for i := 0; i < 8; i++ {
+		s.Move(Pt{200, 32}, 0.9, int64(20+i*8))
+	}
+	// 起笔处有收尖（taper），从 20px 之后检查连续性
+	for x := 20; x < 198; x++ {
+		if m.At(x, 32) == 0 {
+			t.Fatalf("x=%d 处断线了", x)
+		}
+	}
+}

@@ -1,0 +1,351 @@
+package core
+
+// 笔画渲染：沿路径按固定间距盖章（stamp），覆盖率写入笔迹遮罩，
+// 同时把增量合成到标注层，保证实时预览不重复加深。
+
+// Mask 是单通道覆盖率遮罩，与标注层同尺寸。
+type Mask struct {
+	W, H int
+	Cov  []uint8
+}
+
+func NewMask(w, h int) *Mask {
+	return &Mask{W: w, H: h, Cov: make([]uint8, w*h)}
+}
+
+func (m *Mask) Reset(w, h int) {
+	if m.W != w || m.H != h {
+		m.W, m.H = w, h
+		m.Cov = make([]uint8, w*h)
+		return
+	}
+	clear(m.Cov)
+}
+
+func (m *Mask) At(x, y int) uint8 {
+	if x < 0 || y < 0 || x >= m.W || y >= m.H {
+		return 0
+	}
+	return m.Cov[y*m.W+x]
+}
+
+// hash01 是稳定的伪随机噪声，坐标不变则值不变，避免铅笔颗粒闪烁。
+func hash01(x, y int, seed uint32) float64 {
+	h := uint32(x)*374761393 + uint32(y)*668265263 + seed*2246822519
+	h ^= h >> 13
+	h *= 1274126177
+	h ^= h >> 16
+	return float64(h&0xFFFF) / 65535
+}
+
+// Stroke 是一次进行中的笔画。
+type Stroke struct {
+	Preset    BrushPreset
+	Color     Color
+	BaseWidth float64
+	Mask      *Mask
+	Dst       *Image // 标注层；nil 时只写遮罩
+	OffsetX   int
+	OffsetY   int
+	Seed      uint32
+
+	stab       *Stabilizer
+	lastStamp  Pt
+	lastRadius float64
+	stampSet   bool
+	started    bool
+	travel     float64
+	taperLen   float64
+	// PressureOn 为 false 时忽略压感，按标称宽度画（用于重绘已保存的逐点线宽）。
+	PressureOn bool
+	// LastSteps 记录最近一次采样实际盖了几个章，测试和诊断用。
+	LastSteps int
+}
+
+func NewStroke(mask *Mask, dst *Image, offsetX, offsetY int, kind BrushKind, c Color, width float64, ps PressureSettings, seed uint32) *Stroke {
+	p := Preset(kind)
+	return &Stroke{
+		Preset:    p,
+		Color:     c,
+		BaseWidth: maxF(1, width),
+		Mask:      mask,
+		Dst:       dst,
+		OffsetX:   offsetX,
+		OffsetY:   offsetY,
+		Seed:      seed,
+		stab:      NewStabilizer(ps),
+		PressureOn: true,
+	}
+}
+
+func (s *Stroke) pressureActive() bool { return s.stab.Settings().Enabled }// Begin 落笔，返回需要重绘的区域（标注层坐标）。
+func (s *Stroke) Begin(p Pt, pressure float64, t int64) Rect {
+	sm := RawSample{P: p, Pressure: normalizePressure(pressure, s.pressureActive()), Time: t}
+	nodes := s.stab.Begin(sm)
+	s.started = true
+	s.travel = 0
+	s.taperLen = maxF(6, s.BaseWidth*3*s.Preset.Taper)
+	var dirty Rect
+	for _, n := range nodes {
+		r := s.stampNode(n.P, n.Pressure, 1.0)
+		dirty = unionRect(dirty, r)
+	}
+	return dirty
+}
+
+// Move 追加采样。
+func (s *Stroke) Move(p Pt, pressure float64, t int64) Rect {
+	if !s.started {
+		return s.Begin(p, pressure, t)
+	}
+	sm := RawSample{P: p, Pressure: normalizePressure(pressure, s.pressureActive()), Time: t}
+	nodes := s.stab.Push(sm)
+	var dirty Rect
+	for _, n := range nodes {
+		r := s.stampNode(n.P, n.Pressure, 1.0)
+		dirty = unionRect(dirty, r)
+	}
+	return dirty
+}
+
+// End 收笔，补齐尾段。
+func (s *Stroke) End(p *Pt, pressure float64, t int64) Rect {
+	if !s.started {
+		return Rect{}
+	}
+	var end *RawSample
+	if p != nil {
+		sm := RawSample{P: *p, Pressure: normalizePressure(pressure, s.pressureActive()), Time: t}
+		end = &sm
+	}
+	nodes := s.stab.Finish(end)
+	var dirty Rect
+	for _, n := range nodes {
+		r := s.stampNode(n.P, n.Pressure, 1.0)
+		dirty = unionRect(dirty, r)
+	}
+	s.started = false
+	return dirty
+}
+
+func normalizePressure(v float64, enabled bool) float64 {
+	if !enabled {
+		return 1
+	}
+	if v <= 0 {
+		return 0
+	}
+	return clampF(v, 0, 1)
+}
+
+// LastDiameter 返回最近一次盖章的直径。
+func (s *Stroke) LastDiameter() float64 {
+	if s.lastRadius > 0 {
+		return s.lastRadius * 2
+	}
+	return s.BaseWidth
+}
+
+// maxStampSteps 是正常笔速下的盖章步数上限；超过它就把步长拉伸到 1.5r（圆章仍重叠，不断线）。
+// hardMaxSteps 是丢事件/瞬移时的绝对上限，防止单次采样把队列压死。
+const (
+	maxStampSteps = 64
+	hardMaxSteps  = 512
+)
+
+// stampNode 在一次采样点盖章，返回脏区。
+func (s *Stroke) stampNode(p Pt, pressure float64, taper float64) Rect {
+	r := s.Preset.SizeForPressure(pressure, s.BaseWidth) / 2
+	if !isFinite(r) {
+		return Rect{}
+	}
+	// 压力 0（或小到亚像素）不盖任何章：这是"最小压力能到 0 像素"的关键，
+	// 否则每一笔的起手都会先落一个 0.7px 的黑点。
+	if r <= 0 {
+		return Rect{}
+	}
+	if r < 0.15 {
+		r = 0.15
+	}
+	if r > 80 {
+		r = 80
+	}
+	if taper < 1 {
+		r *= taper
+	}
+	if s.travel < s.taperLen && s.Preset.Taper > 0 {
+		k := 0.45 + 0.55*(s.travel/s.taperLen)
+		r *= k
+	}
+	flow := s.Preset.FlowForPressure(pressure)
+
+	var dirty Rect
+	if !s.stampSet {
+		s.lastStamp = p
+		s.lastRadius = r
+		s.stampSet = true
+		return s.stampAt(p.X, p.Y, r, flow)
+	}
+
+	dist := p.Dist(s.lastStamp)
+	if !isFinite(dist) || dist <= 0.01 {
+		s.lastRadius = r
+		return Rect{}
+	}
+	// 步长按"本段最细半径"算，否则起笔阶段半径只有 1px，章间距却按末端的 1.7px 拉伸，会画成虚线
+	rEff := s.effectiveRadius(r)
+	minR := rEff
+	if s.lastRadius < minR {
+		minR = s.lastRadius
+	}
+	if minR < 0.5 {
+		minR = 0.5
+	}
+	step := maxF(0.8, minR*2*s.Preset.Spacing)
+	if step < 0.8 {
+		step = 0.8
+	}
+	steps := int(dist / step)
+	if steps > maxStampSteps {
+		// 步长拉伸到 1.5×最细半径：章直径 2r，相邻章仍有重叠，不会画成虚线
+		stepLen := maxF(0.8, minR*1.5)
+		steps = int(dist / stepLen)
+	}
+	if steps > hardMaxSteps {
+		steps = hardMaxSteps
+	}
+	s.LastSteps = steps
+	if steps < 1 {
+		// 距离太短，只更新目标半径，等下一次采样再盖章。
+		s.lastRadius = r
+		return Rect{}
+	}
+	travel0 := s.travel
+	for i := 1; i <= steps; i++ {
+		t := float64(i) / float64(steps)
+		px := lerp(s.lastStamp.X, p.X, t)
+		py := lerp(s.lastStamp.Y, p.Y, t)
+		rr := lerp(s.lastRadius, r, t)
+		// 收尖因子沿路径渐变，而不是整段都用起点的 0.45
+		if tp := travel0 + dist*t; tp < s.taperLen && s.Preset.Taper > 0 {
+			rr *= 0.45 + 0.55*(tp/s.taperLen)
+		}
+		dirty = unionRect(dirty, s.stampAt(px, py, rr, flow))
+	}
+	s.travel = travel0 + dist
+	s.lastStamp = p
+	s.lastRadius = r
+	return dirty
+}
+
+// effectiveRadius 返回考虑起笔收尖后的实际半径。
+func (s *Stroke) effectiveRadius(r float64) float64 {
+	if s.travel < s.taperLen && s.Preset.Taper > 0 {
+		return r * (0.45 + 0.55*(s.travel/s.taperLen))
+	}
+	return r
+}
+
+// stampAt 在给定中心盖一个圆章。
+func (s *Stroke) stampAt(cx, cy, r, flow float64) Rect {
+	if !isFinite(cx) || !isFinite(cy) || !isFinite(r) || !isFinite(flow) {
+		return Rect{}
+	}
+	if r <= 0 {
+		return Rect{}
+	}
+	if r < 0.15 {
+		r = 0.15
+	}
+	hard := clampF(s.Preset.Hardness, 0, 1)
+	soft := r*(1-hard) + 0.5
+	if soft < 0.5 {
+		soft = 0.5
+	}
+	x0 := maxInt(0, int(floor(cx-r-1)))
+	y0 := maxInt(0, int(floor(cy-r-1)))
+	x1 := mini(s.Mask.W, int(ceil(cx+r+1)))
+	y1 := mini(s.Mask.H, int(ceil(cy+r+1)))
+	var dirty Rect
+	for y := y0; y < y1; y++ {
+		dy := float64(y) + 0.5 - cy
+		for x := x0; x < x1; x++ {
+			dx := float64(x) + 0.5 - cx
+			d := sqrt(dx*dx + dy*dy)
+			if d >= r+1 {
+				continue
+			}
+			cov := clampF((r-d)/soft, 0, 1)
+			cov *= flow
+			if s.Preset.Grain > 0 {
+				g := hash01(x+y*7919, y, s.Seed)
+				cov *= 1 - s.Preset.Grain*(1-g)*0.9
+			}
+			if cov <= 0.002 {
+				continue
+			}
+			ci := y*s.Mask.W + x
+			old := s.Mask.Cov[ci]
+			var nv float64
+			if s.Preset.Accum {
+				nv = float64(old) + (255-float64(old))*cov
+			} else {
+				nv = maxF(float64(old), cov*255)
+			}
+			nv8 := uint8(clampF(nv, 0, 255))
+			if nv8 <= old {
+				continue
+			}
+			s.Mask.Cov[ci] = nv8
+			if s.Dst != nil && s.Color.A > 0 {
+				delta := nv8 - old
+				s.Dst.BlendCoverage(x+s.OffsetX, y+s.OffsetY, s.Color, delta)
+			}
+			dirty = unionRect(dirty, Rect{x, y, 1, 1})
+		}
+	}
+	if dirty.Empty() {
+		return dirty
+	}
+	return dirty.Add(-2, -2, 4, 4)
+}
+
+// Bounds 返回遮罩的非空包围盒，供收笔后做精确重绘。
+func (s *Stroke) Bounds() Rect {
+	minX, minY := s.Mask.W, s.Mask.H
+	maxX, maxY := -1, -1
+	for y := 0; y < s.Mask.H; y++ {
+		row := s.Mask.Cov[y*s.Mask.W : (y+1)*s.Mask.W]
+		for x, v := range row {
+			if v == 0 {
+				continue
+			}
+			if x < minX {
+				minX = x
+			}
+			if x > maxX {
+				maxX = x
+			}
+			if y < minY {
+				minY = y
+			}
+			if y > maxY {
+				maxY = y
+			}
+		}
+	}
+	if maxX < 0 {
+		return Rect{}
+	}
+	return Rect{minX, minY, maxX - minX + 1, maxY - minY + 1}
+}
+
+func unionRect(a, b Rect) Rect {
+	if a.Empty() {
+		return b
+	}
+	if b.Empty() {
+		return a
+	}
+	return a.Union(b)
+}

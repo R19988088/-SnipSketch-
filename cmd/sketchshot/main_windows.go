@@ -1,0 +1,104 @@
+//go:build windows
+
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"time"
+
+	"sketchshot/internal/winui"
+)
+
+const helpText = `速写截图 SketchShot — 带压感的截图标注工具
+
+用法:
+  sketchshot            启动全屏截图
+  sketchshot --smoke    冒烟测试（窗口显示 0.9 秒后自动退出）
+  sketchshot --selftest 渲染自检（不弹窗，生成两张 PNG）
+  sketchshot --probe    压感诊断（WinTab 上下文 / 设备名 / 启动耗时，写入 docs\probe.txt）
+  sketchshot --wt-spy   采集 6 秒 WinTab 包（包数写入 %TEMP%\sketchshot-wtspy.txt）
+  sketchshot --help     显示帮助
+
+快捷键:
+  V 移动   R 矩形   E 椭圆   A 箭头
+  P 墨水笔 B 铅笔   M 马克笔 S 喷枪
+  T 文字   H 高亮   K 马赛克 N 序号   X 橡皮
+  Ctrl+Z 撤销   Ctrl+Shift+Z / Ctrl+Y 重做
+  [ ] 调整笔宽
+  Enter 完成并复制   Esc 取消
+
+输出:
+  自动复制到剪贴板，同时保存到 图片\速写截图\
+`
+
+func main() {
+	// 窗口必须和创建它的线程绑定：Go 的 goroutine 可能被调度到别的 OS 线程，
+	// 那样 GetMessage 会去等一个不属于该窗口的空消息队列，窗口就永久无响应。
+	runtime.LockOSThread()
+	for _, a := range os.Args[1:] {
+		switch a {
+		case "--trace":
+			// 打开运行日志（docs/runtime.log），然后继续正常启动
+			os.Setenv("SKETCHSHOT_TRACE", "1")
+			continue
+		case "-h", "--help", "/?":
+			os.Stdout.WriteString(helpText)
+			return
+		case "--selftest":
+			if err := winui.SelfTest("docs"); err != nil {
+				fmt.Fprintln(os.Stderr, "自检失败:", err)
+				os.Exit(1)
+			}
+			return
+		case "--wt-spy":
+			w, err := winui.NewWindow()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "启动失败:", err)
+				os.Exit(1)
+			}
+			ready := w.WinTabReady()
+			handle := w.WinTabHandle()
+			msgBase := w.WinTabMsg()
+			w.AutoClose(6000)
+			os.WriteFile(filepath.Join(os.TempDir(), "sketchshot-wtspy-start.txt"), []byte("start\n"), 0o644)
+			w.Run()
+			os.WriteFile(filepath.Join(os.TempDir(), "sketchshot-wtspy-end.txt"), []byte("end\n"), 0o644)
+			out := fmt.Sprintf("WinTab=%v handle=%d device=%q packets=%d msg=0x%X\n",
+				ready, handle, winui.WinTabDevice(), w.WinTabPackets(), msgBase)
+			os.WriteFile(filepath.Join(os.TempDir(), "sketchshot-wtspy.txt"), []byte(out), 0o644)
+			return
+		case "--probe":
+			t0 := time.Now()
+			w, err := winui.NewWindow()
+			elapsed := time.Since(t0)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "启动失败:", err)
+				os.Exit(1)
+			}
+			msg := fmt.Sprintf("WinTab=%v handle=%d msg=0x%X device=%q startup=%dms\n",
+				w.WinTabReady(), w.WinTabHandle(), w.WinTabMsg(), winui.WinTabDevice(), elapsed.Milliseconds())
+			os.WriteFile("docs/probe.txt", []byte(msg), 0o644)
+			w.CloseNow()
+			return
+		case "--smoke":
+			w, err := winui.NewWindow()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "启动失败:", err)
+				os.Exit(1)
+			}
+			w.AutoClose(900)
+			w.Run()
+			fmt.Println("冒烟测试通过：窗口创建、抓屏、消息循环、渲染均正常")
+			return
+		}
+	}
+	w, err := winui.NewWindow()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "启动失败:", err)
+		os.Exit(1)
+	}
+	w.Run()
+}

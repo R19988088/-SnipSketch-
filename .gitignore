@@ -1,0 +1,10 @@
+# 构建产物
+*.exe
+/sketchshot.exe
+
+# 运行时日志
+*.log
+*.txt
+
+# 说明：docs 下的 sample-*.png 是 README 用的示例图，保留；selftest 抓图不入库
+docs/selftest-*.png
