@@ -77,6 +77,8 @@ var (
 	pCallWindowProcW        = user32.NewProc("CallWindowProcW")
 	pSetWindowRgn           = user32.NewProc("SetWindowRgn")
 	pSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
+	pGetSysColor                = user32.NewProc("GetSysColor")
+	pGetSysColorBrush           = user32.NewProc("GetSysColorBrush")
 
 	pCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
 	pCreateDCW          = gdi32.NewProc("CreateDCW")
@@ -236,6 +238,8 @@ const (
 	htTransparent = ^uintptr(0)
 	// LWA_ALPHA：SetLayeredWindowAttributes 的整窗 alpha 模式。
 	lwaAlpha = 0x00000002
+	// COLOR_MENU：系统菜单底色，弹出面板的背景直接用它，不再自绘。
+	colorMenu = 15
 
 	hwndTopmost = ^uintptr(0) // -1
 	hwndTop     = uintptr(0)

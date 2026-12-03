@@ -57,6 +57,11 @@ type App struct {
 	// ToneScale 是网点大小（0.1..8）；LiqHardness 是液化硬度（0..1）。
 	ToneScale   float64
 	LiqHardness float64
+	// LiqStrength 是液化笔刷强度（0..1，rust 默认 1.0）；
+	// ToneDensity/ToneAngle 是网点密度（0..100）与角度（0..90）。
+	LiqStrength float64
+	ToneDensity float64
+	ToneAngle   float64
 	// WindowOpacity 是整窗不透明度（1/0.8/0.6/0.4/0.2），对齐 picSSS。
 	WindowOpacity float64
 	// OnWindowOpacity 把新透明度转给窗口层（SetLayeredWindowAttributes）。
@@ -71,7 +76,8 @@ type App struct {
 	curItem    *core.Item
 	widthDrag  bool
 	opacityDrag bool
-	popupDrag   int // 0 无；ui.PopupWidth/Opacity/WindowOpacity 表示正在操作哪个弹出面板
+	popupDrag   int // 0 无；ui.PopupWidth/Opacity/WindowOpacity/Liquify/Tone 表示正在操作哪个弹出面板
+	popupRow    int // 正在拖的行号（多行滑块面板）
 	pressDrag   bool
 	// 液化期间的快照与位移场：一次拖动一套，收笔即释放。
 	liquifySnap  *core.Image
@@ -107,6 +113,10 @@ type App struct {
 	// ProgVersion 每次工具条位图重建时递增，独立窗口据此判断是否需要重新上传。
 	ProgVersion int
 	tbDirty bool
+	// PopupImg 是弹出面板的内容图（透明底），ppVer 是它的版本号。
+	PopupImg *core.Image
+	ppVer    int
+	ppDirty  bool
 	dirty   core.Rect
 
 	preDrag  *core.Image // 拖动标注前标注层的副本
@@ -148,6 +158,9 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 		Opacity:     defaultOpacity(),
 		ToneScale:   defaultToneScale(),
 		LiqHardness: defaultLiqHardness(),
+		LiqStrength: defaultLiqStrength(),
+		ToneDensity: defaultToneDensity(),
+		ToneAngle:   defaultToneAngle(),
 		WindowOpacity: defaultWindowOpacity(),
 		Pressure:    true,
 		PS:          core.DefaultPressureSettings(),
@@ -182,6 +195,11 @@ func (a *App) View() ui.ViewState {
 		ScreenW:       float64(a.Screen.W),
 		ScreenH:       float64(a.Screen.H),
 		WindowOpacity: a.WindowOpacity,
+		LiqStrength:   a.LiqStrength,
+		LiqHardness:   a.LiqHardness,
+		ToneScale:     a.ToneScale,
+		ToneDensity:   a.ToneDensity,
+		ToneAngle:     a.ToneAngle,
 		Pressure:      a.Pressure,
 		CanUndo:      len(a.Items) > 0,
 		CanRedo:      len(a.Redo) > 0,
@@ -224,6 +242,7 @@ func (a *App) UpdateToolbar() {
 	a.Toolbar.Layout(x, y, a.View())
 	a.ShowToolbar = true
 	a.tbDirty = true
+	a.ppDirty = true
 	a.Invalidate(old)
 	a.Invalidate(a.progRect())
 }
@@ -252,6 +271,7 @@ func (a *App) PointerDown(p core.Pt, pressure float64, isPen bool) {
 	// 弹出的滑块面板优先于画布：点面板内拖滑块，点面板外收起并继续正常操作
 	if a.ShowToolbar && a.Toolbar.Popup != ui.PopupNone {
 		if a.Toolbar.PopupContains(int(p.X), int(p.Y)) {
+			a.popupRow = a.Toolbar.PopupRowAt(int(p.Y))
 			a.popupDrag = a.Toolbar.Popup
 			a.applyPopupValue()
 			return
@@ -343,6 +363,7 @@ func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
 		if nh.Kind != a.Hover.Kind || nh.Tool != a.Hover.Tool || nh.Color != a.Hover.Color {
 			a.Hover = nh
 			a.tbDirty = true
+	a.ppDirty = true
 			a.Invalidate(a.progRect())
 		}
 	}
@@ -461,6 +482,7 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 // toolbarChanged 在参数变化时重建工具条缓存，并把展开的滑块面板一起刷新。
 func (a *App) toolbarChanged() {
 	a.tbDirty = true
+	a.ppDirty = true
 	a.Invalidate(a.progRect())
 	if !a.popupBox.Empty() {
 		a.Invalidate(a.popupBox)
@@ -600,6 +622,9 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			Width:   a.Width,
 			Opacity: a.Opacity,
 			Points:  []core.Pt{loc},
+			LiqHardness: a.LiqHardness,
+			LiqStrength: a.LiqStrength,
+			LiqSet:      true,
 		}
 		// picSSS 的液化以"液化开始时的画面"为源，跨整次拖动累积一张位移场
 		a.liquifySnap = a.Layer.Clone()
@@ -613,9 +638,12 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			Width:   a.Width,
 			Opacity: a.Opacity,
 			Points:    []core.Pt{loc},
-			Widths:    []float64{a.Width},
-			ToneScale: a.ToneScale,
-			Box:       core.ToneApplySegment(a.Layer, loc, loc, a.Width/2, a.Width/2, a.toneProfile(), a.Color),
+			Widths:      []float64{a.Width},
+			ToneScale:   a.ToneScale,
+			ToneDensity: a.ToneDensity,
+			ToneAngle:   a.ToneAngle,
+			ToneSet:     true,
+			Box:         core.ToneApplySegment(a.Layer, loc, loc, a.Width/2, a.Width/2, a.toneProfile(), a.Color),
 		}
 		a.Invalidate(a.curItem.Box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 		a.dragBox = a.curItem.Box
@@ -685,7 +713,11 @@ func (a *App) updateLiquify(p core.Pt) {
 		return
 	}
 	hard := a.Width * 0.5 * a.LiqHardness
-	box := a.liquifyField.Step(a.liquifySnap, a.Layer, loc.X, loc.Y, a.Width/2, hard, dx, dy, 1, 0)
+	still := a.LiqStrength
+	if still <= 0 {
+		still = 0.05
+	}
+	box := a.liquifyField.Step(a.liquifySnap, a.Layer, loc.X, loc.Y, a.Width/2, hard, dx, dy, still, 0)
 	if !box.Empty() {
 		a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 		a.dragBox = unionBox(a.dragBox, box)
@@ -701,6 +733,8 @@ func (a *App) toneProfile() core.ToneProfile {
 	if a.ToneScale > 0 {
 		p.Scale = a.ToneScale
 	}
+	p.Density = a.ToneDensity
+	p.Angle = a.ToneAngle
 	return p
 }
 
@@ -820,6 +854,12 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 	switch h.Kind {
 	case ui.HitTool:
 		a.Tool = h.Tool
+		// 专属参数面板只属于液化/网点，切到别的工具要收起，否则锚点按钮不存在
+		if h.Tool != core.ToolLiquify && h.Tool != core.ToolTone {
+			if a.Toolbar.Popup == ui.PopupLiquify || a.Toolbar.Popup == ui.PopupTone {
+				a.Toolbar.Popup = ui.PopupNone
+			}
+		}
 	case ui.HitColor:
 		a.Color = h.Color
 	case ui.HitUndo:
@@ -854,8 +894,17 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 		a.togglePopup(ui.PopupOpacity)
 	case ui.HitWindowOpacity:
 		a.togglePopup(ui.PopupWindowOpacity)
+	case ui.HitToolParams:
+		// 只有液化/网点有专属参数入口
+		switch a.Tool {
+		case core.ToolLiquify:
+			a.togglePopup(ui.PopupLiquify)
+		case core.ToolTone:
+			a.togglePopup(ui.PopupTone)
+		}
 	case ui.HitPopup:
 		// 在弹出面板内按下，立即按位置取值并进入拖动
+		a.popupRow = h.Row
 		a.popupDrag = a.Toolbar.Popup
 		a.applyPopupValue()
 		return
@@ -881,9 +930,9 @@ func (a *App) togglePopup(kind int) {
 	}
 }
 
-// applyPopupValue 按光标位置换算当前弹出滑块的取值。
+// applyPopupValue 按光标位置换算当前弹出面板某一行的取值。
 func (a *App) applyPopupValue() {
-	row := a.Toolbar.PopupSlider()
+	row := a.Toolbar.PopupSliderAt(a.popupRow)
 	if row.W <= 0 {
 		return
 	}
@@ -894,6 +943,22 @@ func (a *App) applyPopupValue() {
 		a.Width = 1 + frac*63
 	case ui.PopupOpacity:
 		a.Opacity = 0.05 + frac*0.95
+	case ui.PopupLiquify:
+		if a.popupRow == 0 {
+			// 强度 0.05..1：0 会让笔刷完全不动，下限留一点
+			a.LiqStrength = 0.05 + frac*0.95
+		} else {
+			a.LiqHardness = frac
+		}
+	case ui.PopupTone:
+		switch a.popupRow {
+		case 0:
+			a.ToneScale = 0.1 + frac*7.9
+		case 1:
+			a.ToneDensity = frac * 100
+		default:
+			a.ToneAngle = frac * 90
+		}
 	case ui.PopupWindowOpacity:
 		// 5 档列表：按光标落在第几行选值（与 picSSS 的预设菜单一致）
 		s := a.Scale()
@@ -1071,6 +1136,7 @@ func (a *App) Prepare(out *core.Image) {
 	a.Out = out
 	a.ensureBase()
 	a.tbDirty = true
+	a.ppDirty = true
 	a.dirty = out.Bounds()
 }
 
@@ -1134,11 +1200,27 @@ func (a *App) programBox() core.Rect {
 	if b.Empty() {
 		return core.Rect{}
 	}
-	if p := a.Toolbar.PopupRect(); !p.Empty() {
-		b = b.Union(p)
-	}
 	return b
 }
+
+// buildPopup 把展开面板的内容单独烤成一张透明底图，交给 popup 窗口叠在系统菜单色上。
+func (a *App) buildPopup() {
+	a.ppDirty = false
+	r := a.Toolbar.PopupRect()
+	if a.Toolbar.Popup == ui.PopupNone || r.Empty() {
+		a.PopupImg = nil
+		return
+	}
+	a.PopupImg = core.NewImage(r.W, r.H)
+	a.Toolbar.RenderPopup(a.PopupImg, a.View(), a.TextR)
+	a.ppVer++
+}
+
+// PopupImage 返回弹出面板的内容图（透明底，只有滑块与文字）。
+func (a *App) PopupImage() *core.Image { return a.PopupImg }
+
+// PopupVersion 是弹出面板内容图的版本号，窗口据此判断是否需要重新上传。
+func (a *App) PopupVersion() int { return a.ppVer }
 
 func (a *App) progRect() core.Rect { return a.programBox() }
 
@@ -1190,6 +1272,9 @@ func (a *App) Commit() core.Rect {
 		d := enterPhase("buildProgram")
 		a.buildProgram()
 		d()
+	}
+	if a.ppDirty {
+		a.buildPopup()
 	}
 	r := a.dirty
 	a.dirty = core.Rect{}
@@ -1316,6 +1401,7 @@ func (a *App) Render(dst *core.Image) {
 	a.Out = dst
 	a.ensureBase()
 	a.tbDirty = true
+	a.ppDirty = true
 	a.dirty = dst.Bounds()
 	a.Commit()
 	a.Out = old

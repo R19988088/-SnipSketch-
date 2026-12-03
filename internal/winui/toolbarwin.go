@@ -147,9 +147,8 @@ func (t *toolbarWindow) rebuild() {
 	t.memDC, t.bmp, t.bits = hdc, hbm, bits
 }
 
-// set 更新窗口位置、圆角区域与内容。region 用面板与弹出面板两个圆角矩形做并集，
-// 弹窗与工具条之间的空隙保持透明，阴影沿真实轮廓走。
-func (t *toolbarWindow) set(box, panel, popup core.Rect, img *core.Image, version int, dpi float64) {
+// set 更新窗口位置、圆角区域与内容。弹窗已经是独立窗口，这里只处理工具条面板本身的轮廓。
+func (t *toolbarWindow) set(box, panel core.Rect, img *core.Image, version int, dpi float64) {
 	if box.Empty() || img == nil || !img.Valid() {
 		if t.visible {
 			pShowWindow.Call(t.hwnd, swHide)
@@ -168,8 +167,8 @@ func (t *toolbarWindow) set(box, panel, popup core.Rect, img *core.Image, versio
 		t.place(box)
 	}
 
-	if panel != t.lastPanel || popup != t.lastPopup {
-		t.lastPanel, t.lastPopup = panel, popup
+	if panel != t.lastPanel {
+		t.lastPanel = panel
 		// dpi 这里是系统 DPI（96/120/144/168），圆角半径要先换算成逻辑倍率
 		scale := dpi / 96
 		if scale <= 0 {
@@ -177,11 +176,6 @@ func (t *toolbarWindow) set(box, panel, popup core.Rect, img *core.Image, versio
 		}
 		radius := int(18 * scale)
 		hr := createRoundRectRgn(panel.X-box.X, panel.Y-box.Y, panel.W, panel.H, radius)
-		if !popup.Empty() {
-			hr2 := createRoundRectRgn(popup.X-box.X, popup.Y-box.Y, popup.W, popup.H, int(14*scale))
-			pCombineRgn.Call(hr, hr, hr2, rgnOr)
-			pDeleteObject.Call(hr2)
-		}
 		// SetWindowRgn 成功后区域归系统所有，不再删除
 		pSetWindowRgn.Call(t.hwnd, hr, 1)
 	}

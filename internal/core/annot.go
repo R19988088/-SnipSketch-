@@ -170,6 +170,14 @@ type Item struct {
 	Box Rect
 	// ToneScale 是网点笔的网屏周期（0.1..8），默认 1。
 	ToneScale float64
+	// ToneDensity / ToneAngle 是网点的密度与角度；ToneSet 为真时三者都按记录值重放。
+	ToneDensity float64
+	ToneAngle   float64
+	ToneSet     bool
+	// LiqHardness / LiqStrength 是液化笔的硬度与强度；LiqSet 为真时按记录值重放。
+	LiqHardness float64
+	LiqStrength float64
+	LiqSet      bool
 }
 
 // Alpha 返回 Item 的合成 alpha：未设置 Opacity（0）时按不透明处理。
@@ -222,7 +230,11 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 		RenderStrokeItem(layer, it)
 	case ToolTone:
 		prof := DefaultToneProfile()
-		if it.ToneScale > 0 {
+		if it.ToneSet {
+			prof.Scale = it.ToneScale
+			prof.Density = it.ToneDensity
+			prof.Angle = it.ToneAngle
+		} else if it.ToneScale > 0 {
 			prof.Scale = it.ToneScale
 		}
 		it.Box = ToneApply(layer, it.Points, it.Widths, prof, it.Color)

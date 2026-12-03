@@ -1,6 +1,6 @@
 package app
 
-// 用户设置持久化：记忆上次用过的笔宽与笔刷不透明度。
+// 用户设置持久化：记忆上次用过的笔宽、笔刷不透明度、液化与网点参数。
 // 路径 %APPDATA%\SketchShot\settings.json，与截图输出目录分开，清理图片不会丢手感。
 
 import (
@@ -9,12 +9,16 @@ import (
 	"path/filepath"
 )
 
+// 用指针区分"字段缺失"和"记录值为 0"，否则 0 会被当成有效值覆盖默认（比如网点角度 0° 与默认 45°）。
 type userSettings struct {
-	Width         float64 `json:"width"`
-	Opacity       float64 `json:"opacity"`
-	ToneScale     float64 `json:"toneScale"`
-	LiqHardness   float64 `json:"liqHardness"`
-	WindowOpacity float64 `json:"windowOpacity"`
+	Width         float64  `json:"width"`
+	Opacity       float64  `json:"opacity"`
+	ToneScale     float64  `json:"toneScale"`
+	LiqHardness   *float64 `json:"liqHardness,omitempty"`
+	LiqStrength   *float64 `json:"liqStrength,omitempty"`
+	ToneDensity   *float64 `json:"toneDensity,omitempty"`
+	ToneAngle     *float64 `json:"toneAngle,omitempty"`
+	WindowOpacity float64  `json:"windowOpacity"`
 }
 
 const (
@@ -74,10 +78,34 @@ func defaultToneScale() float64 {
 
 // defaultLiqHardness 恢复液化硬度。
 func defaultLiqHardness() float64 {
-	if v := loadSettings().LiqHardness; v >= 0 && v <= 1 {
-		return v
+	if v := loadSettings().LiqHardness; v != nil && *v >= 0 && *v <= 1 {
+		return *v
 	}
 	return 0.35
+}
+
+// defaultLiqStrength 恢复液化强度，rust 侧 DEFAULT_STRENGTH = 1.0。
+func defaultLiqStrength() float64 {
+	if v := loadSettings().LiqStrength; v != nil && *v > 0 && *v <= 1 {
+		return *v
+	}
+	return 1
+}
+
+// defaultToneDensity 恢复网点密度，默认对齐 ToneProfile::new(60, 45, 1, 0)。
+func defaultToneDensity() float64 {
+	if v := loadSettings().ToneDensity; v != nil && *v >= 0 && *v <= 100 {
+		return *v
+	}
+	return 60
+}
+
+// defaultToneAngle 恢复网点角度；0° 合法，所以用指针判断是否记录过。
+func defaultToneAngle() float64 {
+	if v := loadSettings().ToneAngle; v != nil && *v >= 0 && *v <= 90 {
+		return *v
+	}
+	return 45
 }
 
 // defaultWindowOpacity 恢复整窗透明度，只接受 picSSS 的 5 档预设值。
@@ -94,11 +122,16 @@ func defaultWindowOpacity() float64 {
 var presetWindowOpacity = []float64{1, 0.8, 0.6, 0.4, 0.2}
 
 func (a *App) saveSettings() {
+	hard, strength := a.LiqHardness, a.LiqStrength
+	density, angle := a.ToneDensity, a.ToneAngle
 	body, err := json.Marshal(userSettings{
 		Width:         a.Width,
 		Opacity:       a.Opacity,
 		ToneScale:     a.ToneScale,
-		LiqHardness:   a.LiqHardness,
+		LiqHardness:   &hard,
+		LiqStrength:   &strength,
+		ToneDensity:   &density,
+		ToneAngle:     &angle,
 		WindowOpacity: a.WindowOpacity,
 	})
 	if err != nil {

@@ -53,13 +53,14 @@ func TestPopupDrawsTrack(t *testing.T) {
 	st := ViewState{DPI: 1, Width: 12, Opacity: 1, ScreenW: 800, ScreenH: 600}
 	tb.Popup = PopupWidth
 	tb.Layout(100, 520, st)
-	im := core.NewImage(800, 600)
-	tb.Draw(im, st, Hit{Kind: HitNone}, nil)
+	r := tb.PopupRect()
+	im := core.NewImage(r.W, r.H)
+	tb.RenderPopup(im, st, nil)
 
 	accent := core.RGB(40, 124, 255)
 	n := 0
-	for y := 0; y < 600; y++ {
-			for x := 0; x < 800; x++ {
+	for y := 0; y < r.H; y++ {
+		for x := 0; x < r.W; x++ {
 			if im.At(x, y) == accent {
 				n++
 			}
@@ -81,14 +82,14 @@ func TestWindowOpacityMenuRows(t *testing.T) {
 	if want := len(core.WindowOpacityPresets)*rowH + 8; r.H != want {
 		t.Fatalf("menu height=%d, want %d", r.H, want)
 	}
-	im := core.NewImage(1920, 1080)
-	tb.Draw(im, st, Hit{Kind: HitNone}, nil)
+	im := core.NewImage(r.W, r.H)
+	tb.RenderPopup(im, st, nil)
 	sel := tb.Theme.SelFill
 	// 0.4 是第 4 项（index 3），该行应出现选中底色
 	idx := 3
-	y := r.Y + 4 + idx*rowH + rowH/2
+	y := 4 + idx*rowH + rowH/2
 	hit := 0
-	for x := r.X + 8; x < r.Right()-8; x++ {
+	for x := 8; x < r.W-8; x++ {
 		if im.At(x, y) == sel {
 			hit++
 		}

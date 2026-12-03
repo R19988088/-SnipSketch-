@@ -46,6 +46,8 @@ type Window struct {
 
 	// tbWin 是工具条的独立顶层窗口，投影由系统画（CS_DROPSHADOW）。
 	tbWin *toolbarWindow
+	// ppWin 是参数面板的独立窗口，底图用系统菜单色，同样由系统画投影。
+	ppWin *popupWindow
 
 	text *GdiText
 
@@ -174,6 +176,11 @@ func NewWindow() (*Window, error) {
 		// 建不出独立窗口时退回主覆盖层合成，功能不受影响
 		w.app.ToolbarOnSeparateWindow = false
 		tracef("toolbar window failed: %v", err)
+	}
+	if pw, err := newPopupWindow(hwnd); err == nil {
+		w.ppWin = pw
+	} else {
+		tracef("popup window failed: %v", err)
 	}
 	tracef("stage hwnd ok")
 	w.applyWindowOpacity(w.app.WindowOpacity)
@@ -318,11 +325,16 @@ func (w *Window) refresh() {
 // syncToolbar 把工具条位图与位置同步到独立窗口。
 // 工具条隐藏（未选区）时窗口一并隐藏，避免空窗口留在屏幕上。
 func (w *Window) syncToolbar() {
-	if w.tbWin == nil || w.app == nil {
+	if w.app == nil {
 		return
 	}
 	box, panel, popup := w.app.ToolbarBox()
-	w.tbWin.set(box, panel, popup, w.app.ProgramImage(), w.app.ProgVersion, w.dpi)
+	if w.tbWin != nil {
+		w.tbWin.set(box, panel, w.app.ProgramImage(), w.app.ProgVersion, w.dpi)
+	}
+	if w.ppWin != nil {
+		w.ppWin.set(popup, w.app.PopupImage(), w.app.PopupVersion(), w.dpi)
+	}
 }
 
 // applyWindowOpacity 把整窗透明度落到当前窗口；工具条窗口同步跟随，
@@ -341,6 +353,9 @@ func (w *Window) applyWindowOpacity(v float64) {
 	}
 	if w.tbWin != nil {
 		w.tbWin.applyOpacity(v)
+	}
+	if w.ppWin != nil {
+		w.ppWin.applyOpacity(v)
 	}
 }
 
@@ -401,6 +416,10 @@ func (w *Window) close() {
 	if w.tbWin != nil {
 		w.tbWin.destroy()
 		w.tbWin = nil
+	}
+	if w.ppWin != nil {
+		w.ppWin.destroy()
+		w.ppWin = nil
 	}
 	pDestroyWindow.Call(w.hwnd)
 	if len(pinWindows) == 0 {

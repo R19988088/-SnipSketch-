@@ -123,9 +123,30 @@ func SelfTest(outDir string) error {
 	a.UpdateToolbar()
 	popup := core.NewImage(im.W, im.H)
 	a.Render(popup)
+	composePopup(a, popup)
 	p3 := filepath.Join(outDir, "selftest-popup.png")
 	if err := saveCoreImage(p3, popup); err != nil {
 		return err
+	}
+
+	// 液化与网点各自的多行参数面板
+	for _, tc := range []struct {
+		tool  core.Tool
+		popup int
+		name  string
+	}{
+		{core.ToolLiquify, ui.PopupLiquify, "selftest-liquify.png"},
+		{core.ToolTone, ui.PopupTone, "selftest-tone.png"},
+	} {
+		a.Tool = tc.tool
+		a.Toolbar.Popup = tc.popup
+		a.UpdateToolbar()
+		dst := core.NewImage(im.W, im.H)
+		a.Render(dst)
+		composePopup(a, dst)
+		if err := saveCoreImage(filepath.Join(outDir, tc.name), dst); err != nil {
+			return err
+		}
 	}
 
 	// 压感曲线抽样，输出到控制台供核对
@@ -139,8 +160,32 @@ func SelfTest(outDir string) error {
 	return nil
 }
 
-func makePressureStroke(layer *core.Image, x0, cy, length, base float64) core.Item {
-	mask := core.NewMask(layer.W, layer.H)
+// composePopup 把弹出面板内容贴回自检图：先用系统菜单色铺底，再叠上滑块内容。
+// 真实运行时这一步由 popup 窗口完成（系统刷子 + 位图），这里只是让自检图接近实际观感。
+func composePopup(a *app.App, dst *core.Image) {
+	img := a.PopupImage()
+	if img == nil || !img.Valid() {
+		return
+	}
+	r := a.Toolbar.PopupRect()
+	menu := core.RGBA(247, 247, 248, 255)
+	for y := r.Y; y < r.Y+r.H; y++ {
+		for x := r.X; x < r.X+r.W; x++ {
+			dst.Blend(x, y, menu)
+		}
+	}
+	for y := 0; y < img.H; y++ {
+		for x := 0; x < img.W; x++ {
+			c := img.At(x, y)
+			if c.A == 0 {
+				continue
+			}
+			dst.Blend(r.X+x, r.Y+y, c)
+		}
+	}
+}
+
+func makePressureStroke(layer *core.Image, x0, cy, length, base float64) core.Item {	mask := core.NewMask(layer.W, layer.H)
 	s := core.NewStroke(mask, nil, 0, 0, core.BrushInk, core.Palette[6], base, core.DefaultPressureSettings(), 99)
 	item := core.Item{Tool: core.ToolPen, Color: core.Palette[6], Width: base, Brush: core.BrushInk, Seed: 99}
 	n := 160
