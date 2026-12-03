@@ -54,6 +54,26 @@ func SelfTest(outDir string) error {
 	core.RenderItem(&pencil, a.Layer, a.Src, txt)
 	a.Items = append(a.Items, pencil)
 
+	// 2b. 网点带：把经过的内容转成 45° 半调网屏
+	tonePts := []core.Pt{
+		{X: 60, Y: float64(h)/2 + 120},
+		{X: 320, Y: float64(h)/2 + 120},
+		{X: 560, Y: float64(h)/2 + 120},
+	}
+	toneItem := core.Item{Tool: core.ToolTone, Start: tonePts[0], End: tonePts[2], Width: 56, Points: tonePts, Widths: []float64{56, 56, 56}}
+	core.RenderItem(&toneItem, a.Layer, a.Src, txt)
+	a.Items = append(a.Items, toneItem)
+
+	// 2c. 液化：把铅笔笔迹中段推一下
+	liqPts := []core.Pt{
+		{X: 240, Y: float64(h)/2 - 96},
+		{X: 330, Y: float64(h)/2 - 60},
+		{X: 420, Y: float64(h)/2 - 40},
+	}
+	liqItem := core.Item{Tool: core.ToolLiquify, Start: liqPts[0], End: liqPts[2], Width: 64, Points: liqPts}
+	core.RenderItem(&liqItem, a.Layer, a.Src, txt)
+	a.Items = append(a.Items, liqItem)
+
 	// 3. 标准 123 序号
 	for i, p := range []core.Pt{{X: 120, Y: 120}, {X: 220, Y: 120}, {X: 320, Y: 120}} {
 		item := core.Item{Tool: core.ToolNumber, Start: p, End: p, Color: []core.Color{

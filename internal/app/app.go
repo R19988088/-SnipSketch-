@@ -59,9 +59,12 @@ type App struct {
 	stroke     *core.Stroke
 	mask       *core.Mask
 	curItem    *core.Item
-	widthDrag   bool
+	widthDrag  bool
 	opacityDrag bool
-	pressDrag   bool
+	pressDrag  bool
+	// 液化期间的快照与位移场：一次拖动一套，收笔即释放。
+	liquifySnap  *core.Image
+	liquifyField *core.LiquifyField
 
 	TextR  core.TextRenderer
 	TextIn TextInput
@@ -284,6 +287,10 @@ func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
 		a.updateLiquify(p)
 		return
 	}
+	if a.curItem != nil && a.curItem.Tool == core.ToolTone {
+		a.updateTone(p)
+		return
+	}
 	if a.ShowToolbar {
 		x, y := int(p.X), int(p.Y)
 		nh := ui.Hit{Kind: ui.HitNone}
@@ -358,13 +365,15 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 		return
 	}
 	if a.curItem != nil {
-		if a.curItem.Tool == core.ToolLiquify {
+		if a.curItem.Tool == core.ToolLiquify || a.curItem.Tool == core.ToolTone {
 			if len(a.curItem.Points) >= 2 {
 				a.Items = append(a.Items, *a.curItem)
 				a.Redo = nil
 			}
 			a.curItem = nil
 			a.dragBox = core.Rect{}
+			a.liquifySnap = nil
+			a.liquifyField = nil
 			return
 		}
 		if a.curItem.Tool == core.ToolSelect {
@@ -482,7 +491,7 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 				a.Invalidate(core.ItemBounds(it, a.TextR).Add(a.Sel.X, a.Sel.Y, 0, 0))
 			})
 		}
-	case core.ToolPen, core.ToolPencil, core.ToolAirbrush, core.ToolMarker, core.ToolWatercolor, core.ToolFineliner, core.ToolTone:
+	case core.ToolPen, core.ToolPencil, core.ToolAirbrush, core.ToolMarker, core.ToolWatercolor, core.ToolFineliner:
 		item := &core.Item{
 			Tool:  a.Tool,
 			Start: loc,
@@ -535,6 +544,23 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			Opacity: a.Opacity,
 			Points:  []core.Pt{loc},
 		}
+		// picSSS 的液化以"液化开始时的画面"为源，跨整次拖动累积一张位移场
+		a.liquifySnap = a.Layer.Clone()
+		a.liquifyField = core.NewLiquifyField(a.Layer.W, a.Layer.H)
+	case core.ToolTone:
+		a.curItem = &core.Item{
+			Tool:    core.ToolTone,
+			Start:   loc,
+			End:     loc,
+			Color:   a.Color,
+			Width:   a.Width,
+			Opacity: a.Opacity,
+			Points:  []core.Pt{loc},
+			Widths:  []float64{a.Width},
+			Box:     core.ToneApplySegment(a.Layer, loc, loc, a.Width/2, a.Width/2, core.DefaultToneProfile()),
+		}
+		a.Invalidate(a.curItem.Box.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		a.dragBox = a.curItem.Box
 	case core.ToolHighlight, core.ToolMosaic, core.ToolRect, core.ToolEllipse, core.ToolArrow:
 		a.curItem = &core.Item{
 			Tool:  a.Tool,
@@ -588,8 +614,31 @@ func (a *App) appendStrokePoint(loc core.Pt, width float64) {
 	a.curItem.Widths = append(a.curItem.Widths, width)
 }
 
-// updateLiquify 处理液化拖动：把笔刷圆内的像素沿移动方向推开。
+// updateLiquify 处理液化拖动：对齐 picSSS，位移场累积、快照采样。
 func (a *App) updateLiquify(p core.Pt) {
+	if a.curItem == nil || a.Layer == nil || a.liquifySnap == nil || a.liquifyField == nil || len(a.curItem.Points) == 0 {
+		return
+	}
+	loc := a.toLocal(p)
+	prev := a.curItem.Points[len(a.curItem.Points)-1]
+	dx := loc.X - prev.X
+	dy := loc.Y - prev.Y
+	if dx*dx+dy*dy < 0.25 {
+		return
+	}
+	hard := a.Width * 0.5 * 0.35
+	box := a.liquifyField.Step(a.liquifySnap, a.Layer, loc.X, loc.Y, a.Width/2, hard, dx, dy, 1, 0)
+	if !box.Empty() {
+		a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		a.dragBox = unionBox(a.dragBox, box)
+		a.curItem.Box = a.dragBox
+	}
+	a.curItem.Points = append(a.curItem.Points, loc)
+	a.curItem.End = loc
+}
+
+// updateTone 处理网点拖动：只对新增段应用网屏，保持与重放同序。
+func (a *App) updateTone(p core.Pt) {
 	if a.curItem == nil || a.Layer == nil || len(a.curItem.Points) == 0 {
 		return
 	}
@@ -600,14 +649,15 @@ func (a *App) updateLiquify(p core.Pt) {
 	if dx*dx+dy*dy < 0.25 {
 		return
 	}
-	box := core.LiquifyPush(a.Layer, loc.X, loc.Y, a.Width/2, dx, dy)
+	a.curItem.Points = append(a.curItem.Points, loc)
+	a.curItem.Widths = append(a.curItem.Widths, a.Width)
+	a.curItem.End = loc
+	box := core.ToneApplySegment(a.Layer, prev, loc, a.Width/2, a.Width/2, core.DefaultToneProfile())
 	if !box.Empty() {
 		a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 		a.dragBox = unionBox(a.dragBox, box)
 		a.curItem.Box = a.dragBox
 	}
-	a.curItem.Points = append(a.curItem.Points, loc)
-	a.curItem.End = loc
 }
 
 func unionBox(a, b core.Rect) core.Rect {

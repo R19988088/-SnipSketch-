@@ -28,7 +28,7 @@ const (
 
 func (t Tool) IsBrush() bool {
 	switch t {
-	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner, ToolTone:
+	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
 		return true
 	}
 	return false
@@ -46,8 +46,6 @@ func (t Tool) BrushKind() BrushKind {
 		return BrushWatercolor
 	case ToolFineliner:
 		return BrushFineliner
-	case ToolTone:
-		return BrushTone
 	default:
 		return BrushInk
 	}
@@ -218,8 +216,10 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 		layer.StrokeEllipse(toFRect(r), maxF(1, it.Width), it.Color)
 	case ToolArrow:
 		drawArrow(layer, it.Start, it.End, maxF(1, it.Width), it.Color)
-	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner, ToolTone:
+	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
 		RenderStrokeItem(layer, it)
+	case ToolTone:
+		it.Box = ToneApply(layer, it.Points, it.Widths, DefaultToneProfile())
 	case ToolHighlight:
 		r := rectFrom(it.Start, it.End)
 		if r.W < 1 || r.H < 1 {
@@ -247,6 +247,8 @@ func ItemBounds(it *Item, txt TextRenderer) Rect {
 		return normalizeRect(it.Start, it.End).Expand(int(it.Width) + 4)
 	case ToolBucket:
 		return it.Box.Expand(1)
+	case ToolTone:
+		return it.Box.Expand(2)
 	case ToolLiquify:
 		return it.Box.Expand(2)
 	case ToolArrow:
