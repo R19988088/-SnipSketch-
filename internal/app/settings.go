@@ -10,10 +10,11 @@ import (
 )
 
 type userSettings struct {
-	Width       float64 `json:"width"`
-	Opacity     float64 `json:"opacity"`
-	ToneScale   float64 `json:"toneScale"`
-	LiqHardness float64 `json:"liqHardness"`
+	Width         float64 `json:"width"`
+	Opacity       float64 `json:"opacity"`
+	ToneScale     float64 `json:"toneScale"`
+	LiqHardness   float64 `json:"liqHardness"`
+	WindowOpacity float64 `json:"windowOpacity"`
 }
 
 const (
@@ -79,12 +80,26 @@ func defaultLiqHardness() float64 {
 	return 0.35
 }
 
+// defaultWindowOpacity 恢复整窗透明度，只接受 picSSS 的 5 档预设值。
+func defaultWindowOpacity() float64 {
+	v := loadSettings().WindowOpacity
+	for _, p := range presetWindowOpacity {
+		if v == p {
+			return v
+		}
+	}
+	return 1
+}
+
+var presetWindowOpacity = []float64{1, 0.8, 0.6, 0.4, 0.2}
+
 func (a *App) saveSettings() {
 	body, err := json.Marshal(userSettings{
-		Width:       a.Width,
-		Opacity:     a.Opacity,
-		ToneScale:   a.ToneScale,
-		LiqHardness: a.LiqHardness,
+		Width:         a.Width,
+		Opacity:       a.Opacity,
+		ToneScale:     a.ToneScale,
+		LiqHardness:   a.LiqHardness,
+		WindowOpacity: a.WindowOpacity,
 	})
 	if err != nil {
 		return

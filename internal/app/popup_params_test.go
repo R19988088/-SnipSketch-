@@ -19,7 +19,7 @@ func newPopupTestApp(t *testing.T) *App {
 	return a
 }
 
-// TestPopupValueMapping 确认三个弹出滑块按位置换算参数，且真的改变状态。
+// TestPopupValueMapping 确认直径与画笔不透明度按位置换算，且真的改变状态。
 func TestPopupValueMapping(t *testing.T) {
 	a := newPopupTestApp(t)
 
@@ -50,31 +50,30 @@ func TestPopupValueMapping(t *testing.T) {
 	if a.Opacity > 0.06 {
 		t.Fatalf("不透明度下限应为 0.05，实际 %.2f", a.Opacity)
 	}
+}
 
-	// 网点细节：0.1x..8x
-	a.Tool = core.ToolTone
-	a.Toolbar.Popup = ui.PopupDetail
+// TestWindowOpacityMenuHit 确认点击第 4 行会把整窗透明度设成 0.4 并回调窗口层。
+func TestWindowOpacityMenuHit(t *testing.T) {
+	a := newPopupTestApp(t)
+	var got float64
+	a.OnWindowOpacity = func(v float64) { got = v }
+
+	a.Toolbar.Popup = ui.PopupWindowOpacity
 	a.UpdateToolbar()
-	row = a.Toolbar.PopupSlider()
-	a.Cursor = core.Pt{X: float64(row.X + row.W/2), Y: float64(row.Y + row.H/2)}
+	r := a.Toolbar.PopupRect()
+	rowH := 34
+	a.Cursor = core.Pt{X: float64(r.X + r.W/2), Y: float64(r.Y + 4 + 3*rowH + rowH/2)}
 	a.applyPopupValue()
-	if a.ToneScale < 3.5 || a.ToneScale > 4.5 {
-		t.Fatalf("中点网点缩放应在 4 附近，实际 %.2f", a.ToneScale)
+
+	if a.WindowOpacity != 0.4 {
+		t.Fatalf("WindowOpacity=%.2f，期望 0.4", a.WindowOpacity)
 	}
-
-	// 液化细节：0..1
-	a.Tool = core.ToolLiquify
-	a.Toolbar.Popup = ui.PopupDetail
-	a.UpdateToolbar()
-	row = a.Toolbar.PopupSlider()
-	a.Cursor = core.Pt{X: float64(row.X + row.W), Y: float64(row.Y + row.H/2)}
-	a.applyPopupValue()
-	if a.LiqHardness < 0.99 {
-		t.Fatalf("液化硬度上限应为 1，实际 %.2f", a.LiqHardness)
+	if got != 0.4 {
+		t.Fatalf("OnWindowOpacity 收到 %.2f，期望 0.4", got)
 	}
 }
 
-// TestPopupFollowsColorAndTool 确认网点跟随当前颜色、液化硬度进到位移场调用。
+// TestToneProfileUsesScale 确认网点缩放仍进到绘制参数（内部默认，不受 UI 影响）。
 func TestToneProfileUsesScale(t *testing.T) {
 	a := newPopupTestApp(t)
 	a.Tool = core.ToolTone

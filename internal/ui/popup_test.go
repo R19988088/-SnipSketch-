@@ -6,20 +6,18 @@ import (
 	"sketchshot/internal/core"
 )
 
-// TestPopupLayoutAndDraw 确认三个弹出滑块都能在屏幕内定位并完整绘制。
+// TestPopupLayoutAndDraw 确认三种弹出面板都能在屏幕内定位并完整绘制。
 func TestPopupLayoutAndDraw(t *testing.T) {
 	tb := Toolbar{Theme: PicSSSTheme()}
 	st := ViewState{
-		DPI:         1,
-		Width:       12,
-		Opacity:     0.8,
-		Tool:        core.ToolTone,
-		ToneScale:   1.5,
-		LiqHardness: 0.4,
-		ScreenW:     1920,
-		ScreenH:     1080,
+		DPI:           1,
+		Width:         12,
+		Opacity:       0.8,
+		WindowOpacity: 0.6,
+		ScreenW:       1920,
+		ScreenH:       1080,
 	}
-	for _, p := range []int{PopupWidth, PopupOpacity, PopupDetail} {
+	for _, p := range []int{PopupWidth, PopupOpacity, PopupWindowOpacity} {
 		tb.Popup = p
 		tb.Layout(1400, 900, st)
 		r := tb.PopupRect()
@@ -30,7 +28,7 @@ func TestPopupLayoutAndDraw(t *testing.T) {
 			t.Fatalf("popup %d out of screen: %+v", p, r)
 		}
 		if slider := tb.PopupSlider(); slider.W <= 0 {
-			t.Fatalf("popup %d: slider width %d", p, slider.W)
+			t.Fatalf("popup %d: hit width %d", p, slider.W)
 		}
 		im := core.NewImage(1920, 1080)
 		tb.Draw(im, st, Hit{Kind: HitNone}, nil)
@@ -61,7 +59,7 @@ func TestPopupDrawsTrack(t *testing.T) {
 	accent := core.RGB(40, 124, 255)
 	n := 0
 	for y := 0; y < 600; y++ {
-		for x := 0; x < 800; x++ {
+			for x := 0; x < 800; x++ {
 			if im.At(x, y) == accent {
 				n++
 			}
@@ -69,5 +67,33 @@ func TestPopupDrawsTrack(t *testing.T) {
 	}
 	if n < 80 {
 		t.Fatalf("accent pixels on popup = %d, want >= 80", n)
+	}
+}
+
+// TestWindowOpacityMenuRows 确认窗口不透明度面板是 5 行，且当前值所在行被选中色填充。
+func TestWindowOpacityMenuRows(t *testing.T) {
+	tb := Toolbar{Theme: PicSSSTheme()}
+	st := ViewState{DPI: 1, WindowOpacity: 0.4, ScreenW: 1920, ScreenH: 1080}
+	tb.Popup = PopupWindowOpacity
+	tb.Layout(1400, 900, st)
+	r := tb.PopupRect()
+	rowH := 34
+	if want := len(core.WindowOpacityPresets)*rowH + 8; r.H != want {
+		t.Fatalf("menu height=%d, want %d", r.H, want)
+	}
+	im := core.NewImage(1920, 1080)
+	tb.Draw(im, st, Hit{Kind: HitNone}, nil)
+	sel := tb.Theme.SelFill
+	// 0.4 是第 4 项（index 3），该行应出现选中底色
+	idx := 3
+	y := r.Y + 4 + idx*rowH + rowH/2
+	hit := 0
+	for x := r.X + 8; x < r.Right()-8; x++ {
+		if im.At(x, y) == sel {
+			hit++
+		}
+	}
+	if hit < 20 {
+		t.Fatalf("selected row %d fill pixels=%d, want >= 20", idx, hit)
 	}
 }

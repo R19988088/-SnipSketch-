@@ -152,7 +152,7 @@ func NewWindow() (*Window, error) {
 	}
 	tracef("stage class ok")
 	hwnd, _, err := pCreateWindowExW.Call(
-		wsExTopmost|wsExToolWindow|wsExAppWindow,
+		wsExTopmost|wsExToolWindow|wsExAppWindow|wsExLayered,
 		uintptr(unsafe.Pointer(utf16Ptr(className))),
 		uintptr(unsafe.Pointer(utf16Ptr("速写截图"))),
 		wsPopup|wsVisible,
@@ -165,6 +165,8 @@ func NewWindow() (*Window, error) {
 	}
 	w.hwnd = hwnd
 	activeWindow = w
+	// 整窗透明度：与 picSSS 的 setWindowOpacity 同一语义，直接走 layered alpha。
+	w.app.OnWindowOpacity = w.applyWindowOpacity
 	// 工具条窗口要挂在主窗口上方，等主窗口 hwnd 有了再建
 	if tb, err := newToolbarWindow(hwnd); err == nil {
 		w.tbWin = tb
@@ -174,6 +176,7 @@ func NewWindow() (*Window, error) {
 		tracef("toolbar window failed: %v", err)
 	}
 	tracef("stage hwnd ok")
+	w.applyWindowOpacity(w.app.WindowOpacity)
 
 	// 指针消息：让鼠标也走 WM_POINTER，统一从 GetPointerPenInfo 拿压感。
 	if err := pEnableMouseInPointer.Find(); err == nil {
@@ -320,6 +323,25 @@ func (w *Window) syncToolbar() {
 	}
 	box, panel, popup := w.app.ToolbarBox()
 	w.tbWin.set(box, panel, popup, w.app.ProgramImage(), w.app.ProgVersion, w.dpi)
+}
+
+// applyWindowOpacity 把整窗透明度落到当前窗口；工具条窗口同步跟随，
+// 与 picSSS 里 setWindowOpacity 作用于整个画布窗口的行为一致。
+func (w *Window) applyWindowOpacity(v float64) {
+	if v <= 0 {
+		v = 1
+	}
+	if v > 1 {
+		v = 1
+	}
+	alpha := uint32(v*255 + 0.5)
+	tracef("window opacity %.2f alpha=%d", v, alpha)
+	if w.hwnd != 0 {
+		pSetLayeredWindowAttributes.Call(w.hwnd, 0, uintptr(alpha), lwaAlpha)
+	}
+	if w.tbWin != nil {
+		w.tbWin.applyOpacity(v)
+	}
 }
 
 // refreshMove 指针移动的刷新。笔每分钟可达 240 帧，全速提交会把 DWM 队列压满（表现为越画越卡），

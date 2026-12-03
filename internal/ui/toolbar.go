@@ -19,18 +19,18 @@ const (
 	HitPressure
 	HitWidth
 	HitOpacity
-	HitDetail
+	HitWindowOpacity
 	HitPopup
 	HitPalette
 	HitBrand
 )
 
-// 弹出滑块面板的三种内容。
+// 弹出面板的三种内容：直径、画笔不透明度、窗口不透明度。
 const (
 	PopupNone = iota
 	PopupWidth
 	PopupOpacity
-	PopupDetail
+	PopupWindowOpacity
 )
 
 // Hit 描述一次命中。
@@ -64,9 +64,8 @@ type ViewState struct {
 	// ScreenW/ScreenH 是屏幕逻辑尺寸，用于把弹出滑块钳制在屏幕内。
 	ScreenW float64
 	ScreenH float64
-	// ToneScale 是网点大小（0.1..8），LiqHardness 是液化硬度（0..1）。
-	ToneScale   float64
-	LiqHardness float64
+	// WindowOpacity 是整窗透明度（1 / 0.8 / 0.6 / 0.4 / 0.2），对齐 picSSS 的预设菜单。
+	WindowOpacity float64
 }
 
 // Toolbar 是两行式浮动工具条，布局复刻 SnapClick：
@@ -80,9 +79,9 @@ type Toolbar struct {
 	SkipShadow bool
 	widthRow core.Rect
 	opacityRow core.Rect
-	detailRow core.Rect
+	windowRow core.Rect
 	titleRow core.Rect
-	// Popup 是当前展开的弹出滑块（PopupNone/Width/Opacity/Detail）。
+	// Popup 是当前展开的弹出面板（PopupNone/Width/Opacity/WindowOpacity）。
 	Popup     int
 	popupRect core.Rect
 }
@@ -156,28 +155,31 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	}
 	cx += grp - swg
 
-	// 三个弹出滑块按钮：直径 / 不透明度 / 细节（网点密度或液化硬度）
+	// 三个弹出控件：直径 / 画笔不透明度 / 窗口不透明度，顺序与 picSSS 一致
 	t.widthRow = core.Rect{int(cx), int(cy), int(btn), int(btn)}
 	t.Buttons = append(t.Buttons, Button{Rect: t.widthRow, Hit: Hit{Kind: HitWidth}})
 	cx += btn + gap
 	t.opacityRow = core.Rect{int(cx), int(cy), int(btn), int(btn)}
 	t.Buttons = append(t.Buttons, Button{Rect: t.opacityRow, Hit: Hit{Kind: HitOpacity}})
 	cx += btn + gap
-	t.detailRow = core.Rect{int(cx), int(cy), int(btn), int(btn)}
-	t.Buttons = append(t.Buttons, Button{Rect: t.detailRow, Hit: Hit{Kind: HitDetail}})
+	t.windowRow = core.Rect{int(cx), int(cy), int(btn), int(btn)}
+	t.Buttons = append(t.Buttons, Button{Rect: t.windowRow, Hit: Hit{Kind: HitWindowOpacity}})
 
 	// 弹出面板位置：贴在被点按钮下方，按屏幕宽度钳制
 	t.popupRect = core.Rect{}
 	if t.Popup != PopupNone {
 		anchor := t.widthRow
+		pw := int(280 * s)
+		ph := int(44 * s)
 		switch t.Popup {
 		case PopupOpacity:
 			anchor = t.opacityRow
-		case PopupDetail:
-			anchor = t.detailRow
+		case PopupWindowOpacity:
+			anchor = t.windowRow
+			// 窗口不透明度是 5 档列表，面板更高
+			pw = int(180 * s)
+			ph = int(float64(len(core.WindowOpacityPresets))*34*s + 8*s)
 		}
-		pw := int(280 * s)
-		ph := int(44 * s)
 		px := anchor.X + anchor.W/2 - pw/2
 		if sw := int(st.ScreenW); sw > 0 {
 			if px+pw > sw-8 {
@@ -260,12 +262,10 @@ func (t *Toolbar) drawPopup(im *core.Image, st ViewState, txt core.TextRenderer)
 	switch t.Popup {
 	case PopupOpacity:
 		value, minV, maxV = st.Opacity, 0.05, 1.0
-	case PopupDetail:
-		if st.Tool == core.ToolTone {
-			value, minV, maxV = st.ToneScale, 0.1, 8.0
-		} else {
-			value, minV, maxV = st.LiqHardness, 0.0, 1.0
-		}
+	case PopupWindowOpacity:
+		// 窗口不透明度是 5 档预设列表，不走滑块
+		t.drawOpacityMenu(im, st, txt, r)
+		return
 	}
 
 	frac := clamp01((value - minV) / (maxV - minV))
@@ -284,13 +284,6 @@ func (t *Toolbar) drawPopup(im *core.Image, st ViewState, txt core.TextRenderer)
 		switch t.Popup {
 		case PopupOpacity:
 			valText = itoa(int(value*100+0.5)) + "%"
-		case PopupDetail:
-			if st.Tool == core.ToolTone {
-				d := int(value*10 + 0.5)
-				valText = itoa(d/10) + "." + itoa(d%10) + "x"
-			} else {
-				valText = itoa(int(value*100+0.5)) + "%"
-			}
 		}
 		val := txt.Render(valText, 11.5*s, false, th.Muted)
 		if val.Valid() {
@@ -299,10 +292,46 @@ func (t *Toolbar) drawPopup(im *core.Image, st ViewState, txt core.TextRenderer)
 	}
 }
 
+// drawOpacityMenu 画窗口不透明度的 5 档预设列表，对齐 picSSS 的 PopupMenuButton。
+func (t *Toolbar) drawOpacityMenu(im *core.Image, st ViewState, txt core.TextRenderer, r core.FRect) {
+	s := st.DPI
+	if s <= 0 {
+		s = 1
+	}
+	rowH := 34 * s
+	pad := 4 * s
+	for i, p := range core.WindowOpacityPresets {
+		row := core.FRect{r.X + pad, r.Y + pad + float64(i)*rowH, r.W - pad*2, rowH}
+		pct := int(p*100 + 0.5)
+		cur := int(st.WindowOpacity*100+0.5) == pct
+		if cur {
+			im.FillRoundRectF(row, 8*s, t.Theme.SelFill)
+		}
+		if txt == nil {
+			continue
+		}
+		label := "窗口 " + itoa(pct) + "%"
+		v := txt.Render(label, 12*s, cur, t.Theme.TextColor)
+		if v.Valid() {
+			im.Draw(v, int(row.X+12*s), int(row.Y+row.H/2)-v.H/2)
+		}
+		if cur {
+			mark := txt.Render("✓", 12*s, false, t.Theme.Accent)
+			if mark.Valid() {
+				im.Draw(mark, int(row.Right()-12*s)-mark.W, int(row.Y+row.H/2)-mark.H/2)
+			}
+		}
+	}
+}
+
 // PopupSlider 返回弹出面板里滑块轨道的可拖区域（与绘制时的轨道同宽）。
 func (t *Toolbar) PopupSlider() core.Rect {
 	if t.Popup == PopupNone {
 		return core.Rect{}
+	}
+	if t.Popup == PopupWindowOpacity {
+		// 菜单按整块面板的行来命中，不是横向轨道
+		return t.popupRect
 	}
 	const labelW = 56
 	return core.Rect{
@@ -440,15 +469,14 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 		}, core.RGBA(c.R, c.G, c.B, 170))
 		im.FillCircle(br.X+br.W/2, br.Y+15*s, 4.4*s, core.RGBA(c.R, c.G, c.B, 200))
 
-	case HitDetail:
-		if hot || t.Popup == PopupDetail {
+	case HitWindowOpacity:
+		if hot || t.Popup == PopupWindowOpacity {
 			im.FillRoundRectF(br, th.BtnRadius*s, th.SelFill)
 		}
-		icon := core.ToolTone
-		if st.Tool == core.ToolLiquify {
-			icon = core.ToolLiquify
-		}
-		drawToolIcon(im, icon, br.X+br.W/2, br.Y+br.H/2, th.IconSize*s, th.Icon)
+		// 半透明方块：整窗透明度的图标
+		box := core.FRect{br.X + 8*s, br.Y + 8*s, br.W - 16*s, br.H - 16*s}
+		im.FillRoundRectF(box, 4*s, core.RGBA(0, 0, 0, 30))
+		im.FillRoundRectF(core.FRect{box.X, box.Y, box.W * 0.62, box.H * 0.62}, 4*s, th.Icon)
 	}
 }
 

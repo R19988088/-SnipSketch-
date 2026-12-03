@@ -76,6 +76,7 @@ var (
 	pGetClientRect          = user32.NewProc("GetClientRect")
 	pCallWindowProcW        = user32.NewProc("CallWindowProcW")
 	pSetWindowRgn           = user32.NewProc("SetWindowRgn")
+	pSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
 
 	pCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
 	pCreateDCW          = gdi32.NewProc("CreateDCW")
@@ -233,6 +234,8 @@ const (
 	// RGN_OR 用于把工具条与弹出面板两块圆角区域合并成一个窗口区域。
 	rgnOr         = 2
 	htTransparent = ^uintptr(0)
+	// LWA_ALPHA：SetLayeredWindowAttributes 的整窗 alpha 模式。
+	lwaAlpha = 0x00000002
 
 	hwndTopmost = ^uintptr(0) // -1
 	hwndTop     = uintptr(0)

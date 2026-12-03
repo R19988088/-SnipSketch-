@@ -57,6 +57,10 @@ type App struct {
 	// ToneScale 是网点大小（0.1..8）；LiqHardness 是液化硬度（0..1）。
 	ToneScale   float64
 	LiqHardness float64
+	// WindowOpacity 是整窗不透明度（1/0.8/0.6/0.4/0.2），对齐 picSSS。
+	WindowOpacity float64
+	// OnWindowOpacity 把新透明度转给窗口层（SetLayeredWindowAttributes）。
+	OnWindowOpacity func(float64)
 	Pressure bool
 	PS       core.PressureSettings
 	// PenSource 是当前压感链路，显示在 HUD 和笔尖旁，方便确认走的 WinTab 还是 Windows Ink。
@@ -67,7 +71,7 @@ type App struct {
 	curItem    *core.Item
 	widthDrag  bool
 	opacityDrag bool
-	popupDrag   int // 0 无；ui.PopupWidth/Opacity/Detail 表示正在拖哪个弹出滑块
+	popupDrag   int // 0 无；ui.PopupWidth/Opacity/WindowOpacity 表示正在操作哪个弹出面板
 	pressDrag   bool
 	// 液化期间的快照与位移场：一次拖动一套，收笔即释放。
 	liquifySnap  *core.Image
@@ -144,6 +148,7 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 		Opacity:     defaultOpacity(),
 		ToneScale:   defaultToneScale(),
 		LiqHardness: defaultLiqHardness(),
+		WindowOpacity: defaultWindowOpacity(),
 		Pressure:    true,
 		PS:          core.DefaultPressureSettings(),
 		NumberN:     1,
@@ -174,11 +179,10 @@ func (a *App) View() ui.ViewState {
 		Color:        a.Color,
 		Width:        a.Width,
 		Opacity:      a.Opacity,
-		ScreenW:      float64(a.Screen.W),
-		ScreenH:      float64(a.Screen.H),
-		ToneScale:    a.ToneScale,
-		LiqHardness:  a.LiqHardness,
-		Pressure:     a.Pressure,
+		ScreenW:       float64(a.Screen.W),
+		ScreenH:       float64(a.Screen.H),
+		WindowOpacity: a.WindowOpacity,
+		Pressure:      a.Pressure,
 		CanUndo:      len(a.Items) > 0,
 		CanRedo:      len(a.Redo) > 0,
 		IsPen:        a.PenActive,
@@ -252,7 +256,14 @@ func (a *App) PointerDown(p core.Pt, pressure float64, isPen bool) {
 			a.applyPopupValue()
 			return
 		}
-		if !a.Toolbar.Inside(int(p.X), int(p.Y)) {
+		// 工具条上方再留 8px 容差：笔尖点工具按钮时经常偏出一两像素，
+		// 不该因此把已经展开的面板收掉（picSSS 里切换工具不会关面板）。
+		slack := int(8 * a.Scale())
+		near := core.Rect{
+			X: a.Toolbar.Bounds.X - slack, Y: a.Toolbar.Bounds.Y - slack,
+			W: a.Toolbar.Bounds.W + slack*2, H: a.Toolbar.Bounds.H + slack*2,
+		}
+		if !near.Contains(int(p.X), int(p.Y)) {
 			a.Toolbar.Popup = ui.PopupNone
 			a.popupDrag = 0
 			a.toolbarChanged()
@@ -805,6 +816,7 @@ func (a *App) textSize() float64   { return 14 + a.Width*1.1 }
 // ---------- 工具条动作 ----------
 
 func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
+	TraceLog("clickToolbar kind=%d tool=%d popup=%d", h.Kind, h.Tool, a.Toolbar.Popup)
 	switch h.Kind {
 	case ui.HitTool:
 		a.Tool = h.Tool
@@ -840,8 +852,8 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 		a.togglePopup(ui.PopupWidth)
 	case ui.HitOpacity:
 		a.togglePopup(ui.PopupOpacity)
-	case ui.HitDetail:
-		a.togglePopup(ui.PopupDetail)
+	case ui.HitWindowOpacity:
+		a.togglePopup(ui.PopupWindowOpacity)
 	case ui.HitPopup:
 		// 在弹出面板内按下，立即按位置取值并进入拖动
 		a.popupDrag = a.Toolbar.Popup
@@ -882,19 +894,44 @@ func (a *App) applyPopupValue() {
 		a.Width = 1 + frac*63
 	case ui.PopupOpacity:
 		a.Opacity = 0.05 + frac*0.95
-	case ui.PopupDetail:
-		if a.Tool == core.ToolTone {
-			// 0.1..8 对应网屏周期的缩放倍率
-			a.ToneScale = 0.1 + frac*7.9
-		} else {
-			a.LiqHardness = frac
+	case ui.PopupWindowOpacity:
+		// 5 档列表：按光标落在第几行选值（与 picSSS 的预设菜单一致）
+		s := a.Scale()
+		rowH := 34 * s
+		idx := int((a.Cursor.Y - float64(row.Y) - 4*s) / rowH)
+		if idx < 0 {
+			idx = 0
 		}
+		if idx >= len(core.WindowOpacityPresets) {
+			idx = len(core.WindowOpacityPresets) - 1
+		}
+		a.setWindowOpacity(core.WindowOpacityPresets[idx])
+		changed = false // 列表点击不需要重建工具条滑块
 	default:
 		changed = false
 	}
 	if changed {
 		a.toolbarChanged()
 	}
+}
+
+// setWindowOpacity 应用整窗透明度并通知窗口层。
+func (a *App) setWindowOpacity(v float64) {
+	if v <= 0 {
+		v = 0.2
+	}
+	if v > 1 {
+		v = 1
+	}
+	if a.WindowOpacity == v {
+		return
+	}
+	a.WindowOpacity = v
+	a.saveSettings()
+	if a.OnWindowOpacity != nil {
+		a.OnWindowOpacity(v)
+	}
+	a.toolbarChanged()
 }
 
 // widthFromX 把滑块横向位置映射到 1..64 px（对齐 picSSS 的直径范围）。
