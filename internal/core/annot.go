@@ -178,6 +178,8 @@ type Item struct {
 	LiqHardness float64
 	LiqStrength float64
 	LiqSet      bool
+	// LiqMode 是液化模式：0 推动 / 1 膨胀 / 2 收缩。
+	LiqMode int
 	// TonePattern 是网屏图样（1..6），ToneSet 为真时按记录值重放。
 	TonePattern int
 	// BucketTol 是油漆桶容差；BucketSet 为真时按记录值重放。

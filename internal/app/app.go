@@ -3,6 +3,7 @@ package app
 import (
 	"image"
 	"image/png"
+	"math"
 	"math/rand"
 	"os"
 	"time"
@@ -54,9 +55,13 @@ type App struct {
 	// ToolbarOnSeparateWindow 为 true 时工具条由独立窗口显示，
 	// 主覆盖层不再合成它；这样投影交给系统 DWM 画。
 	ToolbarOnSeparateWindow bool
-	// ToneScale 是网点大小（0.1..8）；LiqHardness 是液化硬度（0..1）。
-	ToneScale   float64
-	LiqHardness float64
+	// ToneScale 是网点比例（0.1..8）；ToneDiameter 是网点笔径（px）。
+	ToneScale    float64
+	ToneDiameter float64
+	// LiquifyDiameter 是液化笔径（px，默认 120），与画笔直径独立；LiquifyMode 0 推动 / 1 膨胀 / 2 收缩。
+	LiquifyDiameter float64
+	LiquifyMode     int
+	LiqHardness     float64
 	// LiqStrength 是液化笔刷强度（0..1，rust 默认 1.0）；
 	// ToneDensity/ToneAngle 是网点密度（0..100）与角度（0..90）。
 	LiqStrength float64
@@ -81,6 +86,11 @@ type App struct {
 	popupDrag   int // 0 无；ui.PopupWidth/Opacity/Params 表示正在操作哪个弹出面板
 	popupRow    int // 正在拖的行号（多行滑块面板）
 	pressDrag   bool
+	// scrubKey 非零表示正在左右拖工具条上的内联数值；scrubRemainder 累计不足 4px 的位移。
+	scrubKey       ui.ParamKey
+	scrubValue     float64
+	scrubRemainder float64
+	scrubLastX     float64
 	// 液化期间的快照与位移场：一次拖动一套，收笔即释放。
 	liquifySnap  *core.Image
 	liquifyField *core.LiquifyField
@@ -159,8 +169,11 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 		Width:       defaultWidth(),
 		Opacity:     defaultOpacity(),
 		ToneScale:   defaultToneScale(),
-		LiqHardness: defaultLiqHardness(),
+		ToneDiameter: defaultToneDiameter(),
+		LiqHardness: 0, // picSSS 的液化硬度固定 0
 		LiqStrength: defaultLiqStrength(),
+		LiquifyDiameter: defaultLiquifyDiameter(),
+		LiquifyMode:     defaultLiquifyMode(),
 		ToneDensity: defaultToneDensity(),
 		ToneAngle:   defaultToneAngle(),
 		BucketTolerance: defaultBucketTolerance(),
@@ -201,6 +214,9 @@ func (a *App) View() ui.ViewState {
 		LiqStrength:   a.LiqStrength,
 		LiqHardness:   a.LiqHardness,
 		ToneScale:     a.ToneScale,
+		ToneDiameter:  a.ToneDiameter,
+		LiquifyDiameter: a.LiquifyDiameter,
+		LiquifyMode:     a.LiquifyMode,
 		ToneDensity:   a.ToneDensity,
 		ToneAngle:     a.ToneAngle,
 		BucketTolerance: a.BucketTolerance,
@@ -340,6 +356,23 @@ func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
 	}
 	a.Cursor = p
 
+	// 工具条内联数值的水平拖动：每 4 逻辑像素走一步（picSSS 的 _ScrubbableNumber）
+	if a.scrubKey != 0 {
+		dx := p.X - a.scrubLastX
+		a.scrubLastX = p.X
+		a.scrubRemainder += dx
+		q := 4 * a.Scale()
+		if q <= 0 {
+			q = 4
+		}
+		if n := int(a.scrubRemainder / q); n != 0 {
+			a.scrubRemainder -= float64(n) * q
+			a.scrubValue = scrubClamp(a.scrubKey, a.scrubValue+float64(n)*scrubStep(a.scrubKey))
+			a.applyScrub(a.scrubKey, a.scrubValue)
+		}
+		return
+	}
+
 	if a.Dragging {
 		old := normalizeRect(a.DragFrom, a.DragTo).Expand(int(80 * a.Scale()))
 		a.DragTo = p
@@ -406,6 +439,11 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 	defer done()
 	a.Cursor = p
 	a.invalidateCursor()
+	if a.scrubKey != 0 {
+		a.scrubKey = 0
+		a.saveSettings()
+		return
+	}
 	if a.popupDrag != 0 {
 		a.popupDrag = 0
 		a.saveWidth()
@@ -637,12 +675,13 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			Start:   loc,
 			End:     loc,
 			Color:   a.Color,
-			Width:   a.Width,
+			Width:   a.LiquifyDiameter,
 			Opacity: a.Opacity,
 			Points:  []core.Pt{loc},
-			LiqHardness: a.LiqHardness,
+			LiqHardness: 0,
 			LiqStrength: a.LiqStrength,
 			LiqSet:      true,
+			LiqMode:     a.LiquifyMode,
 		}
 		// picSSS 的液化以"液化开始时的画面"为源，跨整次拖动累积一张位移场
 		a.liquifySnap = a.Layer.Clone()
@@ -653,16 +692,16 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			Start:   loc,
 			End:     loc,
 			Color:   a.Color,
-			Width:   a.Width,
+			Width:   a.ToneDiameter,
 			Opacity: a.Opacity,
 			Points:    []core.Pt{loc},
-			Widths:      []float64{a.Width},
+			Widths:      []float64{a.ToneDiameter},
 			ToneScale:   a.ToneScale,
 			ToneDensity: a.ToneDensity,
 			ToneAngle:   a.ToneAngle,
 			TonePattern: a.TonePattern,
 			ToneSet:     true,
-			Box:         core.ToneApplySegment(a.Layer, loc, loc, a.Width/2, a.Width/2, a.toneProfile(), a.Color),
+			Box:         core.ToneApplySegment(a.Layer, loc, loc, a.ToneDiameter/2, a.ToneDiameter/2, a.toneProfile(), a.Color),
 		}
 		a.Invalidate(a.curItem.Box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 		a.dragBox = a.curItem.Box
@@ -729,19 +768,39 @@ func (a *App) updateLiquify(p core.Pt) {
 	prev := a.curItem.Points[len(a.curItem.Points)-1]
 	dx := loc.X - prev.X
 	dy := loc.Y - prev.Y
-	if dx*dx+dy*dy < 0.25 {
+	dist := math.Sqrt(dx*dx + dy*dy)
+	radius := a.LiquifyDiameter / 2
+	// 对齐 rust board.rs：位移太小不落步；大位移拆成最多 2 个子步，避免一次拖太远出现断层。
+	minDist := clampF(radius*0.012, 1.25, 6)
+	if dist < minDist {
 		return
 	}
-	hard := a.Width * 0.5 * a.LiqHardness
+	steps := int(math.Ceil(dist / 64))
+	if steps < 1 {
+		steps = 1
+	}
+	if steps > 2 {
+		steps = 2
+	}
+	stepX := dx / float64(steps)
+	stepY := dy / float64(steps)
 	still := a.LiqStrength
 	if still <= 0 {
 		still = 0.05
 	}
-	box := a.liquifyField.Step(a.liquifySnap, a.Layer, loc.X, loc.Y, a.Width/2, hard, dx, dy, still, 0)
-	if !box.Empty() {
-		a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
-		a.dragBox = unionBox(a.dragBox, box)
-		a.curItem.Box = a.dragBox
+	mode := a.LiquifyMode
+	if a.curItem != nil && a.curItem.LiqMode >= 0 && a.curItem.LiqMode <= 2 {
+		mode = a.curItem.LiqMode
+	}
+	for i := 1; i <= steps; i++ {
+		cx := prev.X + stepX*float64(i)
+		cy := prev.Y + stepY*float64(i)
+		box := a.liquifyField.Step(a.liquifySnap, a.Layer, cx, cy, radius, 0, stepX, stepY, still, mode)
+		if !box.Empty() {
+			a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
+			a.dragBox = unionBox(a.dragBox, box)
+			a.curItem.Box = a.dragBox
+		}
 	}
 	a.curItem.Points = append(a.curItem.Points, loc)
 	a.curItem.End = loc
@@ -886,7 +945,9 @@ func (a *App) textSize() float64   { return 14 + a.Width*1.1 }
 // ---------- 工具条动作 ----------
 
 func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
-	TraceLog("clickToolbar kind=%d tool=%d popup=%d", h.Kind, h.Tool, a.Toolbar.Popup)
+	if TraceLog != nil {
+		TraceLog("clickToolbar kind=%d tool=%d popup=%d", h.Kind, h.Tool, a.Toolbar.Popup)
+	}
 	switch h.Kind {
 	case ui.HitPattern:
 		// 六个网屏预设：图样 + 该预设的密度/角度/缩放
@@ -901,20 +962,22 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 		}
 		return
 	case ui.HitTool:
-		wasSame := a.Tool == h.Tool
 		a.Tool = h.Tool
-		// 参数面板跟着工具走；切到没有专属参数的工具就收起来，避免留一个空面板
-		if a.Toolbar.Popup == ui.PopupParams && len(ui.ParamRows(a.View())) == 0 {
-			a.Toolbar.Popup = ui.PopupNone
+		a.saveSettings()
+	case ui.HitScrub:
+		// 数值直接左右拖：按下即进入拖动，后续位移在 PointerMove 里按 4px 一步换算。
+		a.scrubKey = h.Key
+		a.scrubValue = scrubStartValue(h.Key, a.View())
+		a.scrubRemainder = 0
+		a.scrubLastX = p.X
+		return
+	case ui.HitLiqMode:
+		if h.Row >= 0 && h.Row <= 2 {
+			a.LiquifyMode = h.Row
+			a.saveSettings()
+			a.toolbarChanged()
 		}
-		// 再点一次当前工具按钮＝打开它的数值面板（画笔→直径，其余→专属参数）
-		if wasSame {
-			if len(ui.ParamRows(a.View())) > 0 {
-				a.togglePopup(ui.PopupParams)
-			} else {
-				a.togglePopup(ui.PopupWidth)
-			}
-		}
+		return
 	case ui.HitColor:
 		a.Color = h.Color
 	case ui.HitUndo:
@@ -1019,6 +1082,70 @@ func (a *App) applyPopupValue() {
 		a.ToneAngle = v
 	case ui.ParamBucketTolerance:
 		a.BucketTolerance = v
+	default:
+		return
+	}
+	a.toolbarChanged()
+}
+
+// scrubStartValue 取某个内联数值的拖动起点。
+func scrubStartValue(key ui.ParamKey, st ui.ViewState) float64 {
+	switch key {
+	case ui.ParamWidth:
+		return st.Width
+	case ui.ParamToneDiameter:
+		return st.ToneDiameter
+	case ui.ParamToneScale:
+		return st.ToneScale
+	case ui.ParamBucketTolerance:
+		return st.BucketTolerance * 100
+	case ui.ParamLiquifyDiameter:
+		return st.LiquifyDiameter
+	}
+	return 0
+}
+
+// scrubStep 是拖动一格的增量，对齐 picSSS 的 _ScrubbableNumber.step。
+func scrubStep(key ui.ParamKey) float64 {
+	switch key {
+	case ui.ParamWidth, ui.ParamToneDiameter:
+		return 0.1
+	case ui.ParamToneScale:
+		return 0.05
+	case ui.ParamBucketTolerance, ui.ParamLiquifyDiameter:
+		return 1
+	}
+	return 1
+}
+
+// scrubClamp 按参数范围钳制拖动值。
+func scrubClamp(key ui.ParamKey, v float64) float64 {
+	switch key {
+	case ui.ParamWidth, ui.ParamToneDiameter:
+		return clampF(v, 0.1, 64)
+	case ui.ParamToneScale:
+		return clampF(v, 0.1, 8)
+	case ui.ParamBucketTolerance:
+		return clampF(v, 0, 10)
+	case ui.ParamLiquifyDiameter:
+		return clampF(v, 8, 2000)
+	}
+	return v
+}
+
+// applyScrub 把拖动后的值写回 App。
+func (a *App) applyScrub(key ui.ParamKey, v float64) {
+	switch key {
+	case ui.ParamWidth:
+		a.Width = v
+	case ui.ParamToneDiameter:
+		a.ToneDiameter = v
+	case ui.ParamToneScale:
+		a.ToneScale = v
+	case ui.ParamBucketTolerance:
+		a.BucketTolerance = v / 100
+	case ui.ParamLiquifyDiameter:
+		a.LiquifyDiameter = v
 	default:
 		return
 	}

@@ -25,6 +25,10 @@ const (
 	HitPopup
 	HitPalette
 	HitBrand
+	// HitScrub 是工具条上可直接左右拖拽的数值（picSSS 的 _ScrubbableNumber）。
+	HitScrub
+	// HitLiqMode 是液化模式按钮：0 推动 / 1 膨胀 / 2 收缩。
+	HitLiqMode
 )
 
 // 弹出面板的内容：直径、画笔不透明度、当前工具参数。
@@ -49,6 +53,9 @@ const (
 	ParamToneAngle
 	ParamBucketTolerance
 	ParamMosaicBlock
+	// 网点与液化在 picSSS 里用的是"尺寸 + 比例"和独立的液化直径。
+	ParamToneDiameter
+	ParamLiquifyDiameter
 )
 
 // ParamRow 是参数面板的一行：标签、当前值、范围、显示格式、回写键。
@@ -69,6 +76,8 @@ type Hit struct {
 	Rect  core.Rect
 	// Row 是弹出面板里命中的行号（0 起），只有 HitPopup 有意义。
 	Row int
+	// Key 是 HitScrub 绑定的参数。
+	Key ParamKey
 }
 
 // Button 是工具条里一个可命中矩形。
@@ -105,6 +114,12 @@ type ViewState struct {
 	MosaicBlock float64
 	// TonePattern 是当前选中的网屏图样（1..6）。
 	TonePattern int
+	// ToneDiameter 是网点笔的笔径（px，默认 24）；ToneScale 是网屏比例（倍率，默认 1.00）。
+	ToneDiameter float64
+	// LiquifyDiameter 是液化笔径（px，默认 120），与画笔直径互相独立。
+	LiquifyDiameter float64
+	// LiquifyMode 是液化模式：0 推动 / 1 膨胀 / 2 收缩。
+	LiquifyMode int
 }
 
 // Toolbar 是单行浮动工具条：工具 | 撤销/复重 | 完成 | 色板 | 直径/不透明度/参数。
@@ -117,6 +132,8 @@ type Toolbar struct {
 	widthRow core.Rect
 	opacityRow core.Rect
 	patterns  []core.Rect
+	// selPill 是选中工具连同内联参数整块的灰色胶囊区域。
+	selPill core.Rect
 	// paramAnchor 是当前工具按钮的矩形，参数面板贴着它弹出。
 	paramAnchor core.Rect
 	titleRow core.Rect
@@ -134,12 +151,9 @@ type Toolbar struct {
 const toolsPerRow = 13
 
 // Layout 计算工具条尺寸与按钮矩形。x,y 是工具条左上角（屏幕坐标）。
-// 对齐 picSSS 的单行 56px 工具条：工具 | 撤销/重做/保存/取消 | 完成 | 色板 | 三个弹出滑块。
+// 采用 picSSS 画板的排法：工具按钮固定 40，选中工具在按钮右侧就地展开参数
+// （灰色圆角胶囊包住图标与数值），数值本身可以左右拖动，没有二级弹窗。
 func (t *Toolbar) Layout(x, y int, st ViewState) {
-	// 当前工具没有专属参数时，参数面板不该存在
-	if t.Popup == PopupParams && len(popupRows(t.Popup, st)) == 0 {
-		t.Popup = PopupNone
-	}
 	th := t.Theme
 	s := st.DPI
 	if s <= 0 {
@@ -153,37 +167,48 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	swg := th.SwatchGap * s
 
 	t.Buttons = t.Buttons[:0]
-
-	// 工具按钮的宽度按"图标 + 内联数值"算：画笔/铅笔带直径，网点带大小与密度
-	toolsW := 0.0
-	for i, tool := range core.ToolOrder {
-		toolsW += toolPillW(tool, s, btn)
-		if i > 0 {
-			toolsW += gap
-		}
-	}
-	actionW := 2*btn + gap
-	patternW := 0.0
-	if st.Tool == core.ToolTone {
-		patternW = 6*sw + 5*swg + grp
-	}
-
-	contentW := toolsW + patternW + grp + actionW
-	panelW := int(contentW + pad*2)
-	panelH := int(btn + pad*2)
-
-	t.Bounds = core.Rect{X: x, Y: y, W: panelW, H: panelH}
+	t.popupRect = core.Rect{}
+	t.Popup = PopupNone
+	t.selPill = core.Rect{}
+	t.patterns = t.patterns[:0]
 
 	cx := float64(x) + pad
 	cy := float64(y) + pad
 
 	for i, tool := range core.ToolOrder {
-		w := toolPillW(tool, s, btn)
-		r := core.Rect{int(cx), int(cy), int(w), int(btn)}
-		t.Buttons = append(t.Buttons, Button{Rect: r, Hit: Hit{Kind: HitTool, Tool: tool}})
+		var scrubs []scrubSpec
+		modes := 0
 		if tool == st.Tool {
-			t.paramAnchor = r
+			scrubs, modes = paramBlock(tool, s)
 		}
+		w := btn
+		for _, sc := range scrubs {
+			w += sc.W
+		}
+		w += float64(modes) * 26 * s
+		pill := core.Rect{int(cx), int(cy), int(w), int(btn)}
+		if tool == st.Tool {
+			t.selPill = pill
+			t.paramAnchor = pill
+		}
+
+		px := cx + btn
+		for _, sc := range scrubs {
+			r := core.Rect{int(px), int(cy), int(sc.W), int(btn)}
+			t.Buttons = append(t.Buttons, Button{Rect: r, Hit: Hit{Kind: HitScrub, Key: sc.Key}})
+			px += sc.W
+		}
+		for m := 0; m < modes; m++ {
+			side := 24 * s
+			r := core.Rect{int(px), int(cy) + int((btn-side)/2), int(side), int(side)}
+			t.Buttons = append(t.Buttons, Button{Rect: r, Hit: Hit{Kind: HitLiqMode, Row: m}})
+			px += 26 * s
+		}
+		// 图标命中放最后：数值区跟图标有交叠时优先命数值。
+		t.Buttons = append(t.Buttons, Button{
+			Rect: core.Rect{int(cx), int(cy), int(btn), int(btn)},
+			Hit:  Hit{Kind: HitTool, Tool: tool},
+		})
 		cx += w
 		if i < len(core.ToolOrder)-1 {
 			cx += gap
@@ -191,10 +216,9 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	}
 
 	// 网点选中时，六个网屏图样紧跟在工具后面（picSSS 的排法）
-	t.patterns = t.patterns[:0]
-	sy := cy + (btn-sw)/2
 	if st.Tool == core.ToolTone {
 		cx += grp - gap
+		sy := cy + (btn-sw)/2
 		for i := 0; i < 6; i++ {
 			r := core.Rect{int(cx), int(sy), int(sw), int(sw)}
 			t.patterns = append(t.patterns, r)
@@ -205,7 +229,8 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	} else {
 		cx += grp - gap
 	}
-	// 参考图的收尾：橡皮（✕ 笔）之后的清空与保存
+
+	// 收尾：清空（垃圾桶）与保存
 	for _, h := range []HitKind{HitClear, HitSave} {
 		t.Buttons = append(t.Buttons, Button{
 			Rect: core.Rect{int(cx), int(cy), int(btn), int(btn)},
@@ -213,60 +238,59 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 		})
 		cx += btn + gap
 	}
+	cx -= gap
 
-	// 画笔的直径面板贴画笔按钮；不透明度保持旧入口（无独立按钮）
+	panelW := int(cx + pad - float64(x))
+	panelH := int(btn + pad*2)
+	t.Bounds = core.Rect{X: x, Y: y, W: panelW, H: panelH}
+
 	t.widthRow = t.paramAnchor
 	t.opacityRow = core.Rect{}
-
-	// 弹出面板位置：贴在被点按钮下方，按屏幕宽度钳制
-	t.popupRect = core.Rect{}
-	if t.Popup != PopupNone {
-		anchor := t.widthRow
-		pw := int(280 * s)
-		ph := int(44 * s)
-		switch t.Popup {
-		case PopupOpacity:
-			anchor = t.opacityRow
-		case PopupParams:
-			anchor = t.paramAnchor
-			if anchor.Empty() {
-				anchor = t.widthRow
-			}
-			// 多行参数：左侧标签 60px + 轨道 + 右侧数值 56px
-			pw = int(320 * s)
-			ph = int(float64(len(popupRows(t.Popup, st)))*34*s + 12*s)
-		}
-		px := anchor.X + anchor.W/2 - pw/2
-		if sw := int(st.ScreenW); sw > 0 {
-			if px+pw > sw-8 {
-				px = sw - pw - 8
-			}
-			if px < 8 {
-				px = 8
-			}
-		}
-		py := t.Bounds.Y + t.Bounds.H + int(8*s)
-		if sh := int(st.ScreenH); sh > 0 && py+ph > sh-8 {
-			py = t.Bounds.Y - ph - int(8*s)
-		}
-		t.popupRect = core.Rect{X: px, Y: py, W: pw, H: ph}
-	}
-	// 行高与内边距按当前面板类型算好，供命中换算复用
 	t.popupS = s
-	t.popupPad = int(6 * s)
-	t.popupRowH = int(34 * s)
-	t.popupRowsN = len(popupRows(t.Popup, st))
+	t.popupPad = 0
+	t.popupRowH = 0
+	t.popupRowsN = 0
 }
 
-// toolPillW 返回某个工具按钮的宽度：图标之外再留出内联数值的位置。
-func toolPillW(t core.Tool, s, btn float64) float64 {
-	switch t {
-	case core.ToolPen, core.ToolPencil:
-		return btn + 24*s
+// scrubSpec 是内联数值的宽度与绑定参数。
+type scrubSpec struct {
+	Key ParamKey
+	W   float64
+}
+
+// paramBlock 返回某工具在按钮右侧就地展开的参数：可拖数值 + 液化模式按钮数量。
+func paramBlock(tool core.Tool, s float64) ([]scrubSpec, int) {
+	switch tool {
+	case core.ToolPen, core.ToolPencil, core.ToolEraser:
+		return []scrubSpec{{ParamWidth, 52 * s}}, 0
 	case core.ToolTone:
-		return btn + 48*s
+		return []scrubSpec{
+			{ParamToneDiameter, 58 * s},
+			{ParamToneScale, 46 * s},
+		}, 0
+	case core.ToolBucket:
+		return []scrubSpec{{ParamBucketTolerance, 36 * s}}, 0
+	case core.ToolLiquify:
+		return []scrubSpec{{ParamLiquifyDiameter, 52 * s}}, 3
 	}
-	return btn
+	return nil, 0
+}
+
+// scrubValueText 返回某个内联数值的显示文本，精度按 picSSS 的控件定义。
+func scrubValueText(key ParamKey, st ViewState) string {
+	switch key {
+	case ParamWidth:
+		return f1(st.Width)
+	case ParamToneDiameter:
+		return f1(st.ToneDiameter)
+	case ParamToneScale:
+		return f2(st.ToneScale)
+	case ParamBucketTolerance:
+		return itoa(int(st.BucketTolerance*100 + 0.5))
+	case ParamLiquifyDiameter:
+		return itoa(int(st.LiquifyDiameter + 0.5))
+	}
+	return ""
 }
 
 // At 返回坐标下的命中（没有则 HitNone）。弹出面板优先。
@@ -307,6 +331,12 @@ func (t *Toolbar) Draw(im *core.Image, st ViewState, hovered Hit, txt core.TextR
 		im.FillRoundRectF(core.FRect{r.X + 1, r.Y + 1, r.W - 2, s * 1.2}, th.PanelRadius*s, th.GlassTint)
 	}
 	im.StrokeRoundRectF(r, th.PanelRadius*s, s, th.PanelStroke)
+
+	// 选中工具与它内联的参数数值共用一个灰色胶囊（picSSS 的 tool-selection-surface）
+	if !t.selPill.Empty() {
+		pill := core.FRect{float64(t.selPill.X), float64(t.selPill.Y), float64(t.selPill.W), float64(t.selPill.H)}
+		im.FillRoundRectF(pill, th.BtnRadius*s, th.SelFill)
+	}
 
 	for _, b := range t.Buttons {
 		t.drawButton(im, st, b, hovered, txt)
@@ -495,30 +525,41 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 	switch b.Hit.Kind {
 	case HitTool:
 		selected := st.Tool == b.Hit.Tool
-		if hot {
+		if hot && !selected {
 			im.FillRoundRectF(br, th.BtnRadius*s, th.HoverFill)
-		}
-		if selected {
-			im.FillRoundRectF(br, th.BtnRadius*s, th.SelFill)
 		}
 		c := th.Icon
 		if !toolUsable(b.Hit.Tool, st) {
 			c = th.IconDim
 		}
-		// 画笔 / 铅笔 / 网点把当前数值直接写在按钮里（picSSS 的做法）
-		iconCx := br.X + br.W/2
-		if v := toolValueText(b.Hit.Tool, st); v != "" {
-			iconCx = br.X + 18*s + 2*s
+		drawToolIcon(im, b.Hit.Tool, br.X+br.W/2, br.Y+br.H/2, th.IconSize*s, c)
+
+	case HitScrub:
+		if hot {
+			im.FillRoundRectF(core.FRect{br.X + 1, br.Y + 3*s, br.W - 2, br.H - 6*s}, 6*s, core.RGBA(0, 0, 0, 10))
 		}
-		drawToolIcon(im, b.Hit.Tool, iconCx, br.Y+br.H/2, th.IconSize*s, c)
 		if txt != nil {
-			if v := toolValueText(b.Hit.Tool, st); v != "" {
-				label := txt.Render(v, 12.5*s, b.Hit.Tool != core.ToolTone, th.TextColor)
-				if label.Valid() {
-					im.Draw(label, int(iconCx+th.IconSize*s/2+6*s), int(br.Y+br.H/2)-label.H/2)
-				}
+			v := scrubValueText(b.Hit.Key, st)
+			label := txt.Render(v, 12.5*s, false, th.TextColor)
+			if label.Valid() {
+				im.Draw(label, int(br.X+(br.W-float64(label.W))/2), int(br.Y+(br.H-float64(label.H))/2))
 			}
 		}
+
+	case HitLiqMode:
+		selected := st.LiquifyMode == b.Hit.Row
+		if hot || selected {
+			fill := th.SelFill
+			if selected {
+				fill = core.RGB(133, 135, 145)
+			}
+			im.FillCircle(br.X+br.W/2, br.Y+br.H/2, br.W/2, fill)
+		}
+		c := th.Icon
+		if selected {
+			c = core.RGB(255, 255, 255)
+		}
+		drawLiqModeIcon(im, br.X+br.W/2, br.Y+br.H/2, br.W/2-6*s, b.Hit.Row, c)
 
 	case HitPattern:
 		cx, cy := br.X+br.W/2, br.Y+br.H/2
@@ -669,6 +710,53 @@ func f1(v float64) string {
 		d = 0
 	}
 	return itoa(d/10) + "." + itoa(d%10)
+}
+
+// f2 保留两位小数（网点比例按 picSSS 显示 1.00）。
+func f2(v float64) string {
+	d := int(v*100 + 0.5)
+	if d < 0 {
+		d = 0
+	}
+	return itoa(d/100) + "." + itoa(d/10%10) + itoa(d%10)
+}
+
+// drawLiqModeIcon 画液化模式按钮：0 推动（四向箭头）/ 1 膨胀（向外）/ 2 收缩（向内）。
+func drawLiqModeIcon(im *core.Image, cx, cy, r float64, mode int, c core.Color) {
+	head := func(x, y, dx, dy float64) {
+		// 箭头头部：以 (x,y) 为尖端，朝 (dx,dy) 方向
+		px := -dy
+		p := 2.4
+		tip := core.Pt{X: x, Y: y}
+		b1 := core.Pt{X: x - dx*4*p - px*2*p, Y: y - dy*4*p - px*2*p}
+		b2 := core.Pt{X: x - dx*4*p + px*2*p, Y: y - dy*4*p + px*2*p}
+		im.FillPolygon([]core.Pt{tip, b1, b2}, c)
+	}
+	shaft := func(x1, y1, x2, y2 float64) {
+		im.FillRectF(core.FRect{x1 - 1.2, y1 - 1.2, 2.4, 2.4}, c)
+		_ = x2
+		_ = y2
+	}
+	_ = shaft
+	switch mode {
+	case 0: // 推动：十字四向箭头，两头都带尖
+		im.FillRectF(core.FRect{cx - r*0.75, cy - 1.2, r * 1.5, 2.4}, c)
+		im.FillRectF(core.FRect{cx - 1.2, cy - r*0.75, 2.4, r * 1.5}, c)
+		head(cx+r*0.95, cy, 1, 0)
+		head(cx-r*0.95, cy, -1, 0)
+		head(cx, cy+r*0.95, 0, 1)
+		head(cx, cy-r*0.95, 0, -1)
+	case 1: // 膨胀：箭头从中心向外
+		for _, d := range [][2]float64{{1, 0}, {-1, 0}, {0, 1}, {0, -1}} {
+			head(cx+d[0]*r*0.95, cy+d[1]*r*0.95, d[0], d[1])
+			im.FillRectF(core.FRect{cx + d[0]*r*0.25 - 1.0, cy + d[1]*r*0.25 - 1.0, 2.0, 2.0}, c)
+		}
+	case 2: // 收缩：箭头从外圈朝中心
+		for _, d := range [][2]float64{{1, 0}, {-1, 0}, {0, 1}, {0, -1}} {
+			head(cx+d[0]*r*0.15, cy+d[1]*r*0.15, -d[0], -d[1])
+			im.FillRectF(core.FRect{cx + d[0]*r*0.65 - 1.0, cy + d[1]*r*0.65 - 1.0, 2.0, 2.0}, c)
+		}
+	}
 }
 
 // drawToneGlyph 画一个网屏图样缩略图，对应六种预设的视觉差别。

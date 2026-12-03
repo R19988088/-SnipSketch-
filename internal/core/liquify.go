@@ -206,7 +206,7 @@ func LiquifyReplay(layer *Image, it *Item) Rect {
 	}
 	snap := layer.Clone()
 	field := NewLiquifyField(layer.W, layer.H)
-	hardRatio := 0.35
+	hardRatio := 0.0
 	strength := 1.0
 	if it.LiqSet {
 		hardRatio = it.LiqHardness
@@ -216,13 +216,17 @@ func LiquifyReplay(layer *Image, it *Item) Rect {
 		}
 	}
 	hard := it.Width * 0.5 * hardRatio
+	mode := it.LiqMode
+	if mode < 0 || mode > 2 {
+		mode = 0
+	}
 	var box Rect
 	prev := it.Points[0]
 	for _, p := range it.Points[1:] {
 		dx := p.X - prev.X
 		dy := p.Y - prev.Y
 		if dx*dx+dy*dy >= 0.25 {
-			box = unionRect(box, field.Step(snap, layer, p.X, p.Y, it.Width/2, hard, dx, dy, strength, 0))
+			box = unionRect(box, field.Step(snap, layer, p.X, p.Y, it.Width/2, hard, dx, dy, strength, mode))
 		}
 		prev = p
 	}

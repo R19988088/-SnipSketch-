@@ -14,6 +14,9 @@ type userSettings struct {
 	Width         float64  `json:"width"`
 	Opacity       float64  `json:"opacity"`
 	ToneScale     float64  `json:"toneScale"`
+	ToneDiameter  *float64 `json:"toneDiameter,omitempty"`
+	LiquifyDiameter *float64 `json:"liquifyDiameter,omitempty"`
+	LiquifyMode     *float64 `json:"liquifyMode,omitempty"`
 	LiqHardness   *float64 `json:"liqHardness,omitempty"`
 	LiqStrength   *float64 `json:"liqStrength,omitempty"`
 	ToneDensity   *float64 `json:"toneDensity,omitempty"`
@@ -29,6 +32,11 @@ const (
 )
 
 func settingsFile() string {
+	// 测试用 SKETCHSHOT_SETTINGS 指定临时文件，避免把测试拖出来的数值写进用户配置。
+	if p := os.Getenv("SKETCHSHOT_SETTINGS"); p != "" {
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		return p
+	}
 	dir, err := os.UserConfigDir()
 	if err != nil || dir == "" {
 		dir = os.TempDir()
@@ -75,6 +83,30 @@ func defaultToneScale() float64 {
 		return v
 	}
 	return 1
+}
+
+// defaultToneDiameter 恢复网点笔径，picSSS 默认 24px。
+func defaultToneDiameter() float64 {
+	if v := loadSettings().ToneDiameter; v != nil && *v >= 0.1 && *v <= 512 {
+		return *v
+	}
+	return 24
+}
+
+// defaultLiquifyDiameter 恢复液化笔径，picSSS 默认 120px。
+func defaultLiquifyDiameter() float64 {
+	if v := loadSettings().LiquifyDiameter; v != nil && *v >= 8 && *v <= 2000 {
+		return *v
+	}
+	return 120
+}
+
+// defaultLiquifyMode 恢复液化模式：0 推动 / 1 膨胀 / 2 收缩。
+func defaultLiquifyMode() int {
+	if v := loadSettings().LiquifyMode; v != nil && *v >= 0 && *v <= 2 {
+		return int(*v)
+	}
+	return 0
 }
 
 // defaultLiqHardness 恢复液化硬度。
@@ -138,10 +170,16 @@ func (a *App) saveSettings() {
 	density, angle := a.ToneDensity, a.ToneAngle
 	bucket, mosaic := a.BucketTolerance, a.MosaicBlock
 	pattern := float64(a.TonePattern)
+	toneDiameter := a.ToneDiameter
+	liquifyDiameter := a.LiquifyDiameter
+	liquifyMode := float64(a.LiquifyMode)
 	body, err := json.Marshal(userSettings{
 		Width:       a.Width,
 		Opacity:     a.Opacity,
 		ToneScale:   a.ToneScale,
+		ToneDiameter: &toneDiameter,
+		LiquifyDiameter: &liquifyDiameter,
+		LiquifyMode:     &liquifyMode,
 		LiqHardness: &hard,
 		LiqStrength: &strength,
 		ToneDensity: &density,

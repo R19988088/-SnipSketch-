@@ -1,6 +1,7 @@
 package app
 
 import (
+	"path/filepath"
 	"testing"
 
 	"sketchshot/internal/core"
@@ -10,69 +11,99 @@ import (
 // newPopupTestApp 造一个已确认选区、工具条显示的 App。
 func newPopupTestApp(t *testing.T) *App {
 	t.Helper()
+	// 每个测试用自己的临时设置文件，别把拖出来的值写进 %APPDATA%
+	t.Setenv("SKETCHSHOT_SETTINGS", filepath.Join(t.TempDir(), "settings.json"))
 	a := New(core.NewImage(1920, 1080), 0, 0, 96)
 	a.Sel = core.Rect{X: 100, Y: 100, W: 800, H: 600}
 	a.Mode = ModeEdit
 	a.HasSel = true
 	a.ShowToolbar = true
+	a.Layer = core.NewImage(a.Sel.W, a.Sel.H)
+	a.Src = a.Screen.SubImage(a.Sel)
 	a.UpdateToolbar()
 	return a
 }
 
-// TestPopupValueMapping 确认直径与画笔不透明度按位置换算，且真的改变状态。
-func TestPopupValueMapping(t *testing.T) {
+// scrubRect 找工具条上某个内联数值的命中矩形。
+func scrubRect(a *App, key ui.ParamKey) core.Rect {
+	for _, b := range a.Toolbar.Buttons {
+		if b.Hit.Kind == ui.HitScrub && b.Hit.Key == key {
+			return b.Rect
+		}
+	}
+	return core.Rect{}
+}
+
+// TestScrubWidthDrag 确认画笔直径可以直接在工具条上左右拖，每 4px 走 0.1。
+func TestScrubWidthDrag(t *testing.T) {
 	a := newPopupTestApp(t)
-
-	// 直径：拖到最左 = 1px，最右 = 64px
-	a.Toolbar.Popup = ui.PopupWidth
+	a.Tool = core.ToolPen
 	a.UpdateToolbar()
-	row := a.Toolbar.PopupSlider()
-	if row.W <= 0 {
-		t.Fatalf("popup slider 宽 %d", row.W)
+	r := scrubRect(a, ui.ParamWidth)
+	if r.W <= 0 {
+		t.Fatalf("画笔直径命中区为空")
 	}
-	a.Cursor = core.Pt{X: float64(row.X), Y: float64(row.Y + row.H/2)}
-	a.applyPopupValue()
-	if a.Width > 1.5 {
-		t.Fatalf("拖到最左宽度应为 1，实际 %.2f", a.Width)
+	start := a.Width
+	mid := core.Pt{X: float64(r.X + r.W/2), Y: float64(r.Y + r.H/2)}
+	a.PointerDown(mid, 1, true)
+	if a.scrubKey != ui.ParamWidth {
+		t.Fatalf("按下没有进入直径拖动: %v", a.scrubKey)
 	}
-	a.Cursor = core.Pt{X: float64(row.X + row.W), Y: float64(row.Y + row.H/2)}
-	a.applyPopupValue()
-	if a.Width < 63 {
-		t.Fatalf("拖到最右宽度应为 64，实际 %.2f", a.Width)
-	}
-
-	// 不透明度：最左 5%，最右 100%
-	a.Toolbar.Popup = ui.PopupOpacity
-	a.UpdateToolbar()
-	row = a.Toolbar.PopupSlider()
-	a.Cursor = core.Pt{X: float64(row.X), Y: float64(row.Y + row.H/2)}
-	a.applyPopupValue()
-	if a.Opacity > 0.06 {
-		t.Fatalf("不透明度下限应为 0.05，实际 %.2f", a.Opacity)
+	a.PointerMove(core.Pt{X: mid.X + 40, Y: mid.Y}, 1, true)
+	a.PointerUp(core.Pt{X: mid.X + 40, Y: mid.Y}, 1, true)
+	if got := a.Width - start; got < 0.9 || got > 1.1 {
+		t.Fatalf("右拖 40px 直径应 +1.0，实际 %+.2f", got)
 	}
 }
 
-// TestBucketTolerancePopup 确认油漆桶只有一行"容差"，且范围 0.01..0.5。
-func TestBucketTolerancePopup(t *testing.T) {
+// TestScrubToneDiameterAndScale 确认网点两段数值分别绑定尺寸与比例。
+func TestScrubToneDiameterAndScale(t *testing.T) {
 	a := newPopupTestApp(t)
-	a.Tool = core.ToolBucket
-	a.Toolbar.Popup = ui.PopupParams
+	a.Tool = core.ToolTone
+	a.ToneDiameter, a.ToneScale = 24, 1
 	a.UpdateToolbar()
+	r := scrubRect(a, ui.ParamToneDiameter)
+	mid := core.Pt{X: float64(r.X + r.W/2), Y: float64(r.Y + r.H/2)}
+	a.PointerDown(mid, 1, true)
+	a.PointerMove(core.Pt{X: mid.X + 40, Y: mid.Y}, 1, true)
+	a.PointerUp(core.Pt{X: mid.X + 40, Y: mid.Y}, 1, true)
+	if a.ToneDiameter < 24.9 || a.ToneDiameter > 25.1 {
+		t.Fatalf("网点尺寸 +=1.0 期望 25.0，实际 %.2f", a.ToneDiameter)
+	}
 
-	if n := a.Toolbar.PopupRows(); n != 1 {
-		t.Fatalf("油漆桶参数行 %d，期望 1", n)
+	r = scrubRect(a, ui.ParamToneScale)
+	mid = core.Pt{X: float64(r.X + r.W/2), Y: float64(r.Y + r.H/2)}
+	a.PointerDown(mid, 1, true)
+	a.PointerMove(core.Pt{X: mid.X - 40, Y: mid.Y}, 1, true)
+	a.PointerUp(core.Pt{X: mid.X - 40, Y: mid.Y}, 1, true)
+	if a.ToneScale < 0.49 || a.ToneScale > 0.51 {
+		t.Fatalf("网点比例 -10 步（每步 0.05）期望 0.50，实际 %.2f", a.ToneScale)
 	}
-	a.popupRow = 0
-	row := a.Toolbar.PopupSliderAt(0)
-	a.Cursor = core.Pt{X: float64(row.X + row.W), Y: float64(row.Y + row.H/2)}
-	a.applyPopupValue()
-	if a.BucketTolerance < 0.49 {
-		t.Fatalf("容差上限应为 0.5，实际 %.3f", a.BucketTolerance)
+}
+
+// TestLiquifyModeAndDiameter 确认液化三个模式按钮与独立笔径。
+func TestLiquifyModeAndDiameter(t *testing.T) {
+	a := newPopupTestApp(t)
+	a.Tool = core.ToolLiquify
+	a.LiquifyDiameter, a.LiquifyMode = 120, 0
+	a.UpdateToolbar()
+	if a.LiquifyDiameter != 120 {
+		t.Fatalf("液化默认笔径应为 120，实际 %.0f", a.LiquifyDiameter)
 	}
-	a.Cursor = core.Pt{X: float64(row.X), Y: float64(row.Y + row.H/2)}
-	a.applyPopupValue()
-	if a.BucketTolerance > 0.02 {
-		t.Fatalf("容差下限应为 0.01，实际 %.3f", a.BucketTolerance)
+	// 点第二个模式按钮 = 膨胀
+	var modeRect core.Rect
+	for _, b := range a.Toolbar.Buttons {
+		if b.Hit.Kind == ui.HitLiqMode && b.Hit.Row == 1 {
+			modeRect = b.Rect
+		}
+	}
+	if modeRect.W <= 0 {
+		t.Fatal("找不到膨胀模式按钮")
+	}
+	a.PointerDown(core.Pt{X: float64(modeRect.X + modeRect.W/2), Y: float64(modeRect.Y + modeRect.H/2)}, 1, true)
+	a.PointerUp(core.Pt{X: float64(modeRect.X + modeRect.W/2), Y: float64(modeRect.Y + modeRect.H/2)}, 1, true)
+	if a.LiquifyMode != 1 {
+		t.Fatalf("液化模式应为 1（膨胀），实际 %d", a.LiquifyMode)
 	}
 }
 
@@ -90,82 +121,6 @@ func TestBucketToleranceRecorded(t *testing.T) {
 	if !it.BucketSet || it.BucketTol != 0.2 {
 		t.Fatalf("bucket tol 未记录: set=%v tol=%.3f", it.BucketSet, it.BucketTol)
 	}
-
-	// 重放时 RenderItem 会读 it.BucketTol（见 core.TestRenderItemBucketUsesTolerance）
-}
-
-// TestLiquifyPopupRows 确认液化两行滑块（强度/硬度）分别映射到对应参数。
-func TestLiquifyPopupRows(t *testing.T) {
-	a := newPopupTestApp(t)
-	a.Tool = core.ToolLiquify
-	a.Toolbar.Popup = ui.PopupParams
-	a.UpdateToolbar()
-
-	if n := a.Toolbar.PopupRows(); n != 2 {
-		t.Fatalf("液化参数行 %d，期望 2", n)
-	}
-
-	a.popupRow = 0
-	row := a.Toolbar.PopupSliderAt(0)
-	a.Cursor = core.Pt{X: float64(row.X + row.W), Y: float64(row.Y + row.H/2)}
-	a.applyPopupValue()
-	if a.LiqStrength < 0.95 {
-		t.Fatalf("强度上限应为 1，实际 %.2f", a.LiqStrength)
-	}
-
-	a.popupRow = 1
-	row = a.Toolbar.PopupSliderAt(1)
-	a.Cursor = core.Pt{X: float64(row.X), Y: float64(row.Y + row.H/2)}
-	a.applyPopupValue()
-	if a.LiqHardness > 0.05 {
-		t.Fatalf("硬度下限应为 0，实际 %.2f", a.LiqHardness)
-	}
-}
-
-// TestTonePopupRows 确认网点三行滑块（大小/密度/角度）分别映射到对应参数。
-func TestTonePopupRows(t *testing.T) {
-	a := newPopupTestApp(t)
-	a.Tool = core.ToolTone
-	a.Toolbar.Popup = ui.PopupParams
-	a.UpdateToolbar()
-
-	if n := a.Toolbar.PopupRows(); n != 2 {
-		t.Fatalf("网点参数行 %d，期望 2（大小/密度，角度由六个预设决定）", n)
-	}
-
-	for _, tc := range []struct {
-		row   int
-		right bool
-		want  float64
-		low   bool
-	}{
-		{0, true, 8, false},   // 大小上限 8x
-		{1, true, 100, false}, // 密度上限 100
-		{1, false, 1, true},   // 密度下限 1
-	} {
-		a.popupRow = tc.row
-		row := a.Toolbar.PopupSliderAt(tc.row)
-		x := float64(row.X)
-		if tc.right {
-			x = float64(row.X + row.W)
-		}
-		a.Cursor = core.Pt{X: x, Y: float64(row.Y + row.H/2)}
-		a.applyPopupValue()
-		var got float64
-		switch tc.row {
-		case 0:
-			got = a.ToneScale
-		case 1:
-			got = a.ToneDensity
-		}
-		if tc.low {
-			if got > tc.want+0.5 {
-				t.Fatalf("行 %d 下限应为 %.1f，实际 %.2f", tc.row, tc.want, got)
-			}
-		} else if got < tc.want-0.5 {
-			t.Fatalf("行 %d 上限应为 %.1f，实际 %.2f", tc.row, tc.want, got)
-		}
-	}
 }
 
 // TestToneProfileUsesScale 确认网点缩放仍进到绘制参数（内部默认，不受 UI 影响）。
@@ -179,5 +134,26 @@ func TestToneProfileUsesScale(t *testing.T) {
 	a.ToneScale = 0
 	if p := a.toneProfile(); p.Scale != 1 {
 		t.Fatalf("ToneScale=0 时应回落到 1，实际 %.2f", p.Scale)
+	}
+}
+
+// TestLiquifyUsesDiameterAndMode 确认液化图元记录独立笔径和模式，重放走同一套。
+func TestLiquifyUsesDiameterAndMode(t *testing.T) {
+	a := newPopupTestApp(t)
+	a.Tool = core.ToolLiquify
+	a.LiquifyDiameter = 120
+	a.LiquifyMode = 2
+	a.beginAnnotation(core.Pt{X: 300, Y: 300}, 1, true)
+	if a.curItem == nil {
+		t.Fatal("液化没有开始图元")
+	}
+	if a.curItem.Width != 120 {
+		t.Fatalf("液化图元宽度 %.0f，期望 120", a.curItem.Width)
+	}
+	if a.curItem.LiqMode != 2 {
+		t.Fatalf("液化模式 %d，期望 2", a.curItem.LiqMode)
+	}
+	if a.curItem.LiqHardness != 0 {
+		t.Fatalf("液化硬度 %.2f，期望 0", a.curItem.LiqHardness)
 	}
 }

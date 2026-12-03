@@ -118,33 +118,20 @@ func SelfTest(outDir string) error {
 		return err
 	}
 
-	// 再导出一张展开"直径"滑块面板的覆盖层，验证 popup 形态
-	a.Toolbar.Popup = ui.PopupWidth
-	a.UpdateToolbar()
-	popup := core.NewImage(im.W, im.H)
-	a.Render(popup)
-	composePopup(a, popup)
-	p3 := filepath.Join(outDir, "selftest-popup.png")
-	if err := saveCoreImage(p3, popup); err != nil {
-		return err
-	}
-
-	// 每个有专属参数的工具各导一张，验证参数面板
+	// 每个选中工具各导一张，验证"参数就地展开在工具按钮右侧"的形态（没有二级弹窗）
 	for _, tc := range []struct {
 		tool core.Tool
 		name string
 	}{
+		{core.ToolPen, "selftest-pen.png"},
 		{core.ToolBucket, "selftest-bucket.png"},
-		{core.ToolMosaic, "selftest-mosaic.png"},
 		{core.ToolLiquify, "selftest-liquify.png"},
 		{core.ToolTone, "selftest-tone.png"},
 	} {
 		a.Tool = tc.tool
-		a.Toolbar.Popup = ui.PopupParams
 		a.UpdateToolbar()
 		dst := core.NewImage(im.W, im.H)
 		a.Render(dst)
-		composePopup(a, dst)
 		if err := saveCoreImage(filepath.Join(outDir, tc.name), dst); err != nil {
 			return err
 		}
@@ -157,7 +144,6 @@ func SelfTest(outDir string) error {
 	}
 	fmt.Println("已生成:", p1)
 	fmt.Println("已生成:", p2)
-	fmt.Println("已生成:", p3)
 	return nil
 }
 
