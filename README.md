@@ -111,16 +111,6 @@ go build -o sketchshot.exe .\cmd\sketchshot
 $env:SKETCHSHOT_NO_WINTAB="1"; .\sketchshot.exe
 ```
 
-## 压感数学
-
-与 PhotoCraft 的 `TabletPressureFilter`、picSSS 的 `InputFilter`、SnapClick 的 `AnnotationInputStabilizer` 同一套三层链路：
-
-1. dead zone 与 maximum pressure 归一化到 16 位；
-2. SAI 式曲线：`rise/(rise + elasticity·(1-p)^1.19)`，默认 `elasticity = 4.24`；
-3. 压力与坐标各自做因果滑动平均（默认压力窗口 5、坐标窗口 8），只使用已经到达的采样，因此不引入额外延迟。
-
-默认参数：`deadZone 0.06 / elasticity 4.24 / 坐标平滑 8 / 压力平滑 5`，与 picSSS 画板一致。
-
 ## 目录
 
 ```
