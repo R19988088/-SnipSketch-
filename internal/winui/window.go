@@ -716,8 +716,13 @@ func (w *Window) handleMouse(message, lParam uintptr) {
 	if time.Since(w.lastPointerAt) < 80*time.Millisecond {
 		return
 	}
-	x := float64(int32(int16(lParam & 0xFFFF)))
-	y := float64(int32(int16((lParam >> 16) & 0xFFFF)))
+	// 鼠标坐标一律取屏幕光标位置：WM_LBUTTONDOWN 转发自工具条/面板窗口时，
+	// lParam 是那个小窗口的客户区坐标，直接当覆盖层坐标会把点击算到屏幕左上角，
+	// 表现就是"面板突然消失 + 又开了一次选区"。光标位置永远是对的。
+	var cp point
+	pGetCursorPos.Call(uintptr(unsafe.Pointer(&cp)))
+	x := float64(cp.X - int32(w.vx))
+	y := float64(cp.Y - int32(w.vy))
 	pressure := w.wtPressureFor(1.0, false)
 	switch {
 	case w.wtFresh() && w.wtDown:

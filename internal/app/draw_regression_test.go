@@ -28,15 +28,22 @@ func TestDrawStrokeTouchesLayer(t *testing.T) {
 		t.Fatal("抬笔后没有图元")
 	}
 	// 笔迹是选区局部坐标：屏幕 (300,300) → 局部 (200,200)，到 (400,300)
-	n := 0
+	n, maxA := 0, uint8(0)
 	for y := 185; y < 315; y++ {
 		for x := 185; x < 415; x++ {
-			if a.Layer.At(x, y).A != 0 {
+			if v := a.Layer.At(x, y).A; v != 0 {
 				n++
+				if v > maxA {
+					maxA = v
+				}
 			}
 		}
 	}
 	if n < 500 {
 		t.Fatalf("标注层只有 %d 个不透明像素，笔迹没落层", n)
+	}
+	// 黑笔必须是实色：旧设置里残留 opacity 0.24 时这里只有 60 左右的 alpha
+	if maxA < 240 {
+		t.Fatalf("笔迹最大 alpha 只有 %d，颜色是半透明的", maxA)
 	}
 }

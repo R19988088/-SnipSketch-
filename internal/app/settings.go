@@ -56,11 +56,10 @@ func defaultWidth() float64 {
 	return defaultBrushWidth
 }
 
-// defaultOpacity 恢复上次的笔刷不透明度。
+// defaultOpacity 固定返回 1。
+// picSSS 的画图工具条没有不透明度调节，笔迹就该是实色；
+// 旧版本留下的 opacity:0.24 会让黑笔看起来是半透明灰，必须无视它。
 func defaultOpacity() float64 {
-	if o := loadSettings().Opacity; o >= 0.05 && o <= 1 {
-		return o
-	}
 	return defaultBrushOpacity
 }
 

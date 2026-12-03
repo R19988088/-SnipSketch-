@@ -301,7 +301,17 @@ func (a *App) PointerDown(p core.Pt, pressure float64, isPen bool) {
 		return
 	}
 
+	// 标注状态下点到选区外：不重新开选区，只收面板。
+	// 否则笔尖/鼠标在工具条附近偏出一格，就会"面板没了，还又拉了一次选框"。
 	if !a.Sel.Contains(int(p.X), int(p.Y)) {
+		if a.Mode == ModeEdit {
+			if a.Toolbar.Popup != ui.PopupNone {
+				a.Toolbar.Popup = ui.PopupNone
+				a.popupDrag = 0
+				a.toolbarChanged()
+			}
+			return
+		}
 		a.Mode = ModeSelect
 		a.HasSel = false
 		a.magBox = core.Rect{}

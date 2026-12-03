@@ -53,7 +53,7 @@ var brushPresets = []BrushPreset{
 	{
 		Kind: BrushInk, Name: "墨水笔", Short: "墨水",
 		Hardness: 0.78, Flow: 1.0, Spacing: 0.06,
-		MinSize: 0.18, SizeGamma: 1.0, OpacityBy: 0.15,
+		MinSize: 0.18, SizeGamma: 1.0, OpacityBy: 0.0,
 		TipScale: 1.0,
 	},
 	{
