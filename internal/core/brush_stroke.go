@@ -58,6 +58,8 @@ type Stroke struct {
 	taperLen   float64
 	// PressureOn 为 false 时忽略压感，按标称宽度画（用于重绘已保存的逐点线宽）。
 	PressureOn bool
+	// Opacity 是整支笔的不透明度（0..1），乘在单次盖章覆盖率上。
+	Opacity float64
 	// LastSteps 记录最近一次采样实际盖了几个章，测试和诊断用。
 	LastSteps int
 }
@@ -75,6 +77,7 @@ func NewStroke(mask *Mask, dst *Image, offsetX, offsetY int, kind BrushKind, c C
 		Seed:      seed,
 		stab:      NewStabilizer(ps),
 		PressureOn: true,
+		Opacity:    1,
 	}
 }
 
@@ -164,8 +167,10 @@ func (s *Stroke) stampNode(p Pt, pressure float64, taper float64) Rect {
 	if r <= 0 {
 		return Rect{}
 	}
-	if r < 0.15 {
-		r = 0.15
+	// 直径小于 0.5px 的章落在屏幕上不到一个像素，按"不出墨"处理：
+	// 这是最小压力能真正到 0px 的第二道闸（第一道是 SizeForPressure）。
+	if r < 0.25 {
+		return Rect{}
 	}
 	if r > 80 {
 		r = 80
@@ -177,7 +182,7 @@ func (s *Stroke) stampNode(p Pt, pressure float64, taper float64) Rect {
 		k := 0.45 + 0.55*(s.travel/s.taperLen)
 		r *= k
 	}
-	flow := s.Preset.FlowForPressure(pressure)
+	flow := s.Preset.FlowForPressure(pressure) * s.Opacity
 
 	var dirty Rect
 	if !s.stampSet {
@@ -254,8 +259,10 @@ func (s *Stroke) stampAt(cx, cy, r, flow float64) Rect {
 	if r <= 0 {
 		return Rect{}
 	}
-	if r < 0.15 {
-		r = 0.15
+	// 直径小于 0.5px 的章落在屏幕上不到一个像素，按"不出墨"处理：
+	// 这是最小压力能真正到 0px 的第二道闸（第一道是 SizeForPressure）。
+	if r < 0.25 {
+		return Rect{}
 	}
 	hard := clampF(s.Preset.Hardness, 0, 1)
 	soft := r*(1-hard) + 0.5

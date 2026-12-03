@@ -20,6 +20,7 @@ const (
 	ToolMosaic
 	ToolNumber
 	ToolEraser
+	ToolBucket
 	toolCount
 )
 
@@ -90,6 +91,8 @@ func (t Tool) Name() string {
 		return "序号"
 	case ToolEraser:
 		return "橡皮"
+	case ToolBucket:
+		return "填充"
 	}
 	return "?"
 }
@@ -126,15 +129,16 @@ func (t Tool) Shortcut() byte {
 		return 'N'
 	case ToolEraser:
 		return 'X'
+	case ToolBucket:
+		return 'G'
 	}
 	return 0
 }
 
-// 工具条上的排列顺序，参考 SnapClick 的 makeAllToolsGroup。
+// 工具条上的排列顺序，对齐 picSSS 的画布工具排：移动 / 橡皮 / 画笔 / 铅笔 / 喷枪 / 填充 / 水滴 / 马赛克。
+// 其余工具保留枚举与快捷键，暂不放进工具条。
 var ToolOrder = []Tool{
-	ToolSelect, ToolRect, ToolEllipse, ToolArrow,
-	ToolPen, ToolPencil, ToolMarker, ToolAirbrush, ToolWatercolor, ToolFineliner,
-	ToolText, ToolHighlight, ToolMosaic, ToolNumber, ToolEraser,
+	ToolSelect, ToolEraser, ToolPen, ToolPencil, ToolAirbrush, ToolBucket, ToolWatercolor, ToolMosaic,
 }
 
 // Item 是一条标注。
@@ -151,6 +155,22 @@ type Item struct {
 	Number   int
 	Brush    BrushKind
 	Seed     uint32
+	// Opacity 是笔画整体不透明度（0..1），重绘时按它压 alpha。
+	Opacity float64
+	// Box 记录填充这类"没有几何范围"的图元实际改动区域。
+	Box Rect
+}
+
+// Alpha 返回 Item 的合成 alpha：未设置 Opacity（0）时按不透明处理。
+func (it *Item) Alpha() uint8 {
+	op := it.Opacity
+	if op <= 0 {
+		op = 1
+	}
+	if op > 1 {
+		op = 1
+	}
+	return uint8(float64(it.Color.A) * op)
 }
 
 func (it *Item) Translate(dx, dy float64) {
@@ -198,6 +218,8 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 		layer.StrokeRoundRectF(toFRect(r), 2, 1, it.Color.WithAlpha(140))
 	case ToolMosaic:
 		drawMosaic(layer, src, it)
+	case ToolBucket:
+		it.Box = BucketFill(layer, int(it.Start.X), int(it.Start.Y), it.Color, 0.06)
 	case ToolText:
 		drawText(layer, it, txt)
 	case ToolNumber:
@@ -210,6 +232,8 @@ func ItemBounds(it *Item, txt TextRenderer) Rect {
 	switch it.Tool {
 	case ToolRect, ToolEllipse, ToolHighlight, ToolMosaic:
 		return normalizeRect(it.Start, it.End).Expand(int(it.Width) + 4)
+	case ToolBucket:
+		return it.Box.Expand(1)
 	case ToolArrow:
 		return normalizeRect(it.Start, it.End).Expand(int(it.Width*4) + 10)
 	case ToolNumber:
@@ -303,7 +327,7 @@ func RenderStrokeItem(layer *Image, it *Item) {
 		}
 		s.StampLine(prev.Sub(origin), p.Sub(origin), prevW, w)
 	}
-	CompositeMask(layer, mask, b.X, b.Y, it.Color)
+	CompositeMask(layer, mask, b.X, b.Y, it.Color.WithAlpha(it.Alpha()))
 }
 
 // StampDot 在一点上盖一个标称宽度为 w 的章。
@@ -351,8 +375,8 @@ func (s *Stroke) StampRaw(p Pt, pressure float64) {
 
 // stampCover 只写遮罩的盖章（重绘用）。
 func (s *Stroke) stampCover(cx, cy, r, flow float64) {
-	if r < 0.35 {
-		r = 0.35
+	if r < 0.25 {
+		return
 	}
 	hard := clampF(s.Preset.Hardness, 0, 1)
 	soft := r*(1-hard) + 0.5

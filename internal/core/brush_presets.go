@@ -113,7 +113,7 @@ func (b BrushPreset) SizeForPressure(pressure, base float64) float64 {
 	if b.Taper > 0 {
 		// 起收笔收尖只作用在两端，由 Stroke 额外处理，这里保持中性。
 	}
-	return maxF(0.3, base*size*b.TipScale)
+	return maxF(0, base*size*b.TipScale)
 }
 
 // FlowForPressure 返回压力下的单次覆盖率（0..1）。

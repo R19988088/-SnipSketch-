@@ -1,7 +1,7 @@
 package app
 
-// 用户设置持久化：目前记忆上次用过的笔宽。
-// 路径 %APPDATA%\SketchShot\settings.json，与截图输出目录分开，卸载/清理图片不会丢手感。
+// 用户设置持久化：记忆上次用过的笔宽与笔刷不透明度。
+// 路径 %APPDATA%\SketchShot\settings.json，与截图输出目录分开，清理图片不会丢手感。
 
 import (
 	"encoding/json"
@@ -10,8 +10,14 @@ import (
 )
 
 type userSettings struct {
-	Width float64 `json:"width"`
+	Width   float64 `json:"width"`
+	Opacity float64 `json:"opacity"`
 }
+
+const (
+	defaultBrushWidth   = 4.0
+	defaultBrushOpacity = 1.0
+)
 
 func settingsFile() string {
 	dir, err := os.UserConfigDir()
@@ -23,35 +29,40 @@ func settingsFile() string {
 	return filepath.Join(dir, "settings.json")
 }
 
-const defaultBrushWidth = 4.0
+func loadSettings() userSettings {
+	var s userSettings
+	body, err := os.ReadFile(settingsFile())
+	if err != nil {
+		return s
+	}
+	_ = json.Unmarshal(body, &s)
+	return s
+}
 
 // defaultWidth 给新建的 App 选初始笔宽：有记忆用记忆，没有用 4px。
 func defaultWidth() float64 {
-	if w := loadWidth(); w > 0 {
+	if w := loadSettings().Width; w >= 1 && w <= 200 {
 		return w
 	}
 	return defaultBrushWidth
 }
 
-// loadWidth 返回上次使用的笔宽；没有记录或值非法时返回 0，由调用方给默认值。
-func loadWidth() float64 {
-	body, err := os.ReadFile(settingsFile())
-	if err != nil {
-		return 0
+// defaultOpacity 恢复上次的笔刷不透明度。
+func defaultOpacity() float64 {
+	if o := loadSettings().Opacity; o >= 0.05 && o <= 1 {
+		return o
 	}
-	var s userSettings
-	if json.Unmarshal(body, &s) != nil {
-		return 0
-	}
-	if s.Width < 1 || s.Width > 200 {
-		return 0
-	}
-	return s.Width
+	return defaultBrushOpacity
 }
 
 // saveWidth 记住当前笔宽。只在一次拖动结束或点击滑块时调用，不在移动过程中写盘。
-func (a *App) saveWidth() {
-	body, err := json.Marshal(userSettings{Width: a.Width})
+func (a *App) saveWidth() { a.saveSettings() }
+
+// saveOpacity 记住当前不透明度。
+func (a *App) saveOpacity() { a.saveSettings() }
+
+func (a *App) saveSettings() {
+	body, err := json.Marshal(userSettings{Width: a.Width, Opacity: a.Opacity})
 	if err != nil {
 		return
 	}

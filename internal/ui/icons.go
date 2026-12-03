@@ -89,6 +89,20 @@ func drawToolIcon(im *core.Image, tool core.Tool, cx, cy, size float64, c core.C
 		im.StrokeSegment(core.Pt{cx - 5.6*u, cy + 5.6*u}, core.Pt{cx + 1.4*u, cy + 7.6*u}, lw, c)
 		im.StrokeRoundRectF(core.FRect{cx - 7.6*u, cy - 1.4*u, 15.2 * u, 5.6 * u}, 1.4*u, 1.1*u, core.RGBA(c.R, c.G, c.B, 190))
 
+	case core.ToolBucket:
+		// 油漆桶：一个倒梯形桶身 + 底部一条淌下的色块
+		im.FillPolygon([]core.Pt{
+			{cx - 6.2 * u, cy - 3.0 * u},
+			{cx + 6.2 * u, cy - 3.0 * u},
+			{cx + 3.8 * u, cy + 5.2 * u},
+			{cx - 3.8 * u, cy + 5.2 * u},
+		}, core.RGBA(c.R, c.G, c.B, 70))
+		im.StrokeSegment(core.Pt{cx - 6.2*u, cy - 3.0*u}, core.Pt{cx + 6.2*u, cy - 3.0*u}, lw, c)
+		im.StrokeSegment(core.Pt{cx + 6.2*u, cy - 3.0*u}, core.Pt{cx + 3.8*u, cy + 5.2*u}, lw, c)
+		im.StrokeSegment(core.Pt{cx + 3.8*u, cy + 5.2*u}, core.Pt{cx - 3.8*u, cy + 5.2*u}, lw, c)
+		im.StrokeSegment(core.Pt{cx - 3.8*u, cy + 5.2*u}, core.Pt{cx - 6.2*u, cy - 3.0*u}, lw, c)
+		im.FillCircle(cx+7.6*u, cy+4.2*u, 2.2*u, core.RGBA(c.R, c.G, c.B, 200))
+
 	case core.ToolMosaic:
 		cell := 4.4 * u
 		gap := 1.2 * u

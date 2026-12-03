@@ -18,6 +18,7 @@ const (
 	HitDone
 	HitPressure
 	HitWidth
+	HitOpacity
 	HitPalette
 	HitBrand
 )
@@ -41,6 +42,7 @@ type ViewState struct {
 	Tool      core.Tool
 	Color     core.Color
 	Width     float64
+	Opacity   float64
 	Pressure  bool
 	CanUndo   bool
 	CanRedo   bool
@@ -61,6 +63,7 @@ type Toolbar struct {
 	// SkipShadow 为真时不画投影，由调用方复用缓存好的阴影层。
 	SkipShadow bool
 	widthRow core.Rect
+	opacityRow core.Rect
 	titleRow core.Rect
 }
 
@@ -84,17 +87,18 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 
 	t.Buttons = t.Buttons[:0]
 
-	// 第一行：13 个工具 + 分隔 + 撤销/重做 + 分隔 + 复制/贴图/保存/取消 + Done
+	// 第一行：8 个工具 + 分隔 + 撤销/重做 + 分隔 + 保存/取消 + Done
 	toolsW := float64(len(core.ToolOrder))*btn + float64(len(core.ToolOrder)-1)*gap
 	sepW := grp
 	undoW := 2*btn + gap
-	copyW := 4*btn + 3*gap
+	actW := 2*btn + gap
 	doneW := 62 * s
-	total1 := toolsW + sepW + undoW + sepW + copyW + gap + doneW
+	total1 := toolsW + sepW + undoW + sepW + actW + gap + doneW
 
-	// 第二行：色板 + 调色盘 + 笔宽 + 压感
+	// 第二行：7 色 + 直径滑块 + 不透明度滑块
 	colorsW := float64(len(core.Palette))*sw + float64(len(core.Palette)-1)*swg
-	second := colorsW + grp + btn + grp + 118*s + 14*s + 78*s
+	sliderW := 118 * s
+	second := colorsW + grp + sliderW + 14*s + sliderW
 
 	contentW := maxF(total1, second)
 	panelW := int(contentW + pad*2)
@@ -123,7 +127,7 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 		cx += btn + gap
 	}
 	cx += grp - gap
-	for _, h := range []HitKind{HitCopy, HitPin, HitSave, HitCancel} {
+	for _, h := range []HitKind{HitSave, HitCancel} {
 		t.Buttons = append(t.Buttons, Button{
 			Rect: core.Rect{int(cx), int(cy), int(btn), int(btn)},
 			Hit:  Hit{Kind: h},
@@ -148,22 +152,15 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 		_ = i
 	}
 	rx += grp - swg
-	t.Buttons = append(t.Buttons, Button{
-		Rect: core.Rect{int(rx), int(ry + (sw-sw)/2), int(sw), int(sw)},
-		Hit:  Hit{Kind: HitPalette},
-	})
-	rx += sw + grp
 
-	// 笔宽滑块
-	t.widthRow = core.Rect{int(rx), int(ry + sw/2 - 10*s), int(118 * s), int(20 * s)}
+	// 直径滑块
+	t.widthRow = core.Rect{int(rx), int(ry + sw/2 - 10*s), int(sliderW), int(20 * s)}
 	t.Buttons = append(t.Buttons, Button{Rect: t.widthRow, Hit: Hit{Kind: HitWidth}})
-	rx += 118*s + 14*s
+	rx += sliderW + 14*s
 
-	// 压感开关
-	t.Buttons = append(t.Buttons, Button{
-		Rect: core.Rect{int(rx), int(ry + (sw-26*s)/2), int(78 * s), int(26 * s)},
-		Hit:  Hit{Kind: HitPressure},
-	})
+	// 不透明度滑块
+	t.opacityRow = core.Rect{int(rx), int(ry + sw/2 - 10*s), int(sliderW), int(20 * s)}
+	t.Buttons = append(t.Buttons, Button{Rect: t.opacityRow, Hit: Hit{Kind: HitOpacity}})
 }
 
 // At 返回坐标下的命中（没有则 HitNone）。
@@ -213,7 +210,7 @@ func (t *Toolbar) Draw(im *core.Image, st ViewState, hovered Hit, txt core.TextR
 		if label == "" {
 			label = st.Tool.Name()
 		}
-		text := label + "   " + itoa(int(st.Width+0.5)) + " px"
+		text := label + "   " + itoa(int(st.Width+0.5)) + " px   " + itoa(int(st.Opacity*100+0.5)) + "%"
 		if st.PenSource != "" {
 			text += "   ·   " + st.PenSource
 		}
@@ -330,9 +327,18 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 		trackY := br.Y + br.H/2
 		track := core.FRect{br.X, trackY - 2*s, br.W, 4 * s}
 		im.FillRoundRectF(track, 2*s, core.RGBA(255, 255, 255, 30))
-		frac := clamp01((st.Width - 1) / 59)
+		frac := clamp01((st.Width - 1) / 63)
 		knobX := br.X + 10*s + frac*(br.W-20*s)
 		im.FillCircle(knobX, trackY, 8*s, core.RGB(58, 140, 255))
+		im.FillCircle(knobX, trackY, 2.5*s, core.RGBA(255, 255, 255, 220))
+
+	case HitOpacity:
+		trackY := br.Y + br.H/2
+		track := core.FRect{br.X, trackY - 2*s, br.W, 4 * s}
+		im.FillRoundRectF(track, 2*s, core.RGBA(255, 255, 255, 30))
+		frac := clamp01((st.Opacity - 0.05) / 0.95)
+		knobX := br.X + 10*s + frac*(br.W-20*s)
+		im.FillCircle(knobX, trackY, 8*s, core.RGB(245, 158, 11))
 		im.FillCircle(knobX, trackY, 2.5*s, core.RGBA(255, 255, 255, 220))
 	}
 }
@@ -341,6 +347,9 @@ func sameHitRect(a, b Hit) bool { return true }
 
 // WidthRow 返回笔宽滑块的矩形，供拖动时换算取值。
 func (t *Toolbar) WidthRow() core.Rect { return t.widthRow }
+
+// OpacityRow 返回不透明度滑块的矩形。
+func (t *Toolbar) OpacityRow() core.Rect { return t.opacityRow }
 
 func toolUsable(t core.Tool, st ViewState) bool { return true }
 

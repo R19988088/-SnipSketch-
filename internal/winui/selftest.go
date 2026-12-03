@@ -72,7 +72,7 @@ func SelfTest(outDir string) error {
 	core.RenderItem(&ell, a.Layer, a.Src, txt)
 	a.Items = append(a.Items, ell)
 
-	arrow := core.Item{Tool: core.ToolArrow, Start: core.Pt{X: 520, Y: 300}, End: core.Pt{X: 900, Y: 300}, Color: core.Palette[8], Width: 5}
+	arrow := core.Item{Tool: core.ToolArrow, Start: core.Pt{X: 520, Y: 300}, End: core.Pt{X: 900, Y: 300}, Color: core.Palette[1], Width: 5}
 	core.RenderItem(&arrow, a.Layer, a.Src, txt)
 	a.Items = append(a.Items, arrow)
 

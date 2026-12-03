@@ -50,6 +50,7 @@ type App struct {
 	Tool     core.Tool
 	Color    core.Color
 	Width    float64
+	Opacity  float64
 	Pressure bool
 	PS       core.PressureSettings
 	// PenSource 是当前压感链路，显示在 HUD 和笔尖旁，方便确认走的 WinTab 还是 Windows Ink。
@@ -58,8 +59,9 @@ type App struct {
 	stroke     *core.Stroke
 	mask       *core.Mask
 	curItem    *core.Item
-	widthDrag  bool
-	pressDrag  bool
+	widthDrag   bool
+	opacityDrag bool
+	pressDrag   bool
 
 	TextR  core.TextRenderer
 	TextIn TextInput
@@ -128,6 +130,7 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 		Tool:        core.ToolPen,
 		Color:       core.Palette[0],
 		Width:       defaultWidth(),
+		Opacity:     defaultOpacity(),
 		Pressure:    true,
 		PS:          core.DefaultPressureSettings(),
 		NumberN:     1,
@@ -157,6 +160,7 @@ func (a *App) View() ui.ViewState {
 		Tool:         a.Tool,
 		Color:        a.Color,
 		Width:        a.Width,
+		Opacity:      a.Opacity,
 		Pressure:     a.Pressure,
 		CanUndo:      len(a.Items) > 0,
 		CanRedo:      len(a.Redo) > 0,
@@ -271,6 +275,11 @@ func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
 		a.toolbarChanged()
 		return
 	}
+	if a.opacityDrag {
+		a.Opacity = a.opacityFromX(float64(a.Toolbar.OpacityRow().X), float64(a.Toolbar.OpacityRow().W))
+		a.toolbarChanged()
+		return
+	}
 	if a.ShowToolbar {
 		x, y := int(p.X), int(p.Y)
 		nh := ui.Hit{Kind: ui.HitNone}
@@ -306,6 +315,11 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 	defer done()
 	a.Cursor = p
 	a.invalidateCursor()
+	if a.opacityDrag {
+		a.opacityDrag = false
+		a.saveOpacity()
+		return
+	}
 	if a.widthDrag {
 		a.widthDrag = false
 		a.saveWidth()
@@ -464,6 +478,7 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			Width: a.Width,
 			Brush: a.Tool.BrushKind(),
 			Seed:  rand.Uint32(),
+			Opacity: a.Opacity,
 		}
 		a.curItem = item
 		if a.mask == nil || a.mask.W != a.Sel.W || a.mask.H != a.Sel.H {
@@ -471,6 +486,7 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		}
 		a.mask.Reset(a.Sel.W, a.Sel.H)
 		a.stroke = core.NewStroke(a.mask, a.Layer, 0, 0, a.Tool.BrushKind(), a.Color, a.Width, a.pressureSettings(), item.Seed)
+		a.stroke.Opacity = a.Opacity
 		d := enterPhase("stroke.Begin")
 		if beginDirty := a.stroke.Begin(loc, pressure, nowMillis()); !beginDirty.Empty() {
 			a.Invalidate(beginDirty.Add(a.Sel.X, a.Sel.Y, 0, 0))
@@ -482,6 +498,20 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 	case core.ToolEraser:
 		a.curItem = &core.Item{Tool: core.ToolEraser, Start: loc, End: loc}
 		a.eraseAt(loc)
+	case core.ToolBucket:
+		a.Items = append(a.Items, core.Item{
+			Tool:    core.ToolBucket,
+			Start:   loc,
+			End:     loc,
+			Color:   a.Color,
+			Width:   a.Width,
+			Opacity: a.Opacity,
+		})
+		a.Redo = nil
+		it := &a.Items[len(a.Items)-1]
+		core.RenderItem(it, a.Layer, a.Src, a.TextR)
+		a.Invalidate(it.Box.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		a.curItem = nil
 	case core.ToolHighlight, core.ToolMosaic, core.ToolRect, core.ToolEllipse, core.ToolArrow:
 		a.curItem = &core.Item{
 			Tool:  a.Tool,
@@ -636,20 +666,34 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 		a.widthDrag = true
 		a.Width = a.widthFromX(float64(h.Rect.X), float64(h.Rect.W))
 		a.saveWidth()
+	case ui.HitOpacity:
+		a.opacityDrag = true
+		a.Opacity = a.opacityFromX(float64(h.Rect.X), float64(h.Rect.W))
+		a.saveOpacity()
 	case ui.HitPalette:
 		a.SetMessage("色板：点击第二行圆点切换颜色")
 	}
 	a.UpdateToolbar()
 }
 
-// widthFromX 把滑块横向位置映射到 1..60 px。
+// widthFromX 把滑块横向位置映射到 1..64 px（对齐 picSSS 的直径范围）。
 func (a *App) widthFromX(rowX, rowW float64) float64 {
 	if rowW <= 0 {
 		return a.Width
 	}
 	frac := (a.Cursor.X - rowX - 10*a.Scale()) / (rowW - 20*a.Scale())
 	frac = clampF(frac, 0, 1)
-	return 1 + frac*59
+	return 1 + frac*63
+}
+
+// opacityFromX 把滑块位置映射到 5%..100%。
+func (a *App) opacityFromX(rowX, rowW float64) float64 {
+	if rowW <= 0 {
+		return a.Opacity
+	}
+	frac := (a.Cursor.X - rowX - 10*a.Scale()) / (rowW - 20*a.Scale())
+	frac = clampF(frac, 0, 1)
+	return 0.05 + frac*0.95
 }
 
 // ---------- 撤销 / 重做 ----------
