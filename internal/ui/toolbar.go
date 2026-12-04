@@ -210,25 +210,26 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 			Hit:  Hit{Kind: HitTool, Tool: tool},
 		})
 		cx += w
+		// 网点选中时，六个网屏图样紧跟网点胶囊之后、填充/液化之前（picSSS 的排法）。
+		// 先补 grp-gap，再让循环末尾统一加 gap，净效果是一个组间距。
+		if tool == core.ToolTone && st.Tool == core.ToolTone {
+			cx += grp - gap
+			sy := cy + (btn-sw)/2
+			for i := 0; i < 6; i++ {
+				r := core.Rect{int(cx), int(sy), int(sw), int(sw)}
+				t.patterns = append(t.patterns, r)
+				t.Buttons = append(t.Buttons, Button{Rect: r, Hit: Hit{Kind: HitPattern, Row: i}})
+				cx += sw + swg
+			}
+			cx += grp - gap
+		}
 		if i < len(core.ToolOrder)-1 {
 			cx += gap
 		}
 	}
 
-	// 网点选中时，六个网屏图样紧跟在工具后面（picSSS 的排法）
-	if st.Tool == core.ToolTone {
-		cx += grp - gap
-		sy := cy + (btn-sw)/2
-		for i := 0; i < 6; i++ {
-			r := core.Rect{int(cx), int(sy), int(sw), int(sw)}
-			t.patterns = append(t.patterns, r)
-			t.Buttons = append(t.Buttons, Button{Rect: r, Hit: Hit{Kind: HitPattern, Row: i}})
-			cx += sw + swg
-		}
-		cx += grp - swg
-	} else {
-		cx += grp - gap
-	}
+	// 最后一组工具和色板之间留一个组间距。
+	cx += grp - gap
 
 	// 色板：七色固定色，点一下直接切换当前标注颜色。
 	sy := cy + (btn-sw)/2
