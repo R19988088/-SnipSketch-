@@ -24,3 +24,15 @@ func TestBlendOpaque(t *testing.T) {
 		t.Fatalf("不透明合成结果不对: %+v", c)
 	}
 }
+
+func TestClearRectOnlyClearsInside(t *testing.T) {
+	im := NewImage(20, 20)
+	im.Fill(RGB(255, 255, 255))
+	im.ClearRect(Rect{X: 5, Y: 6, W: 4, H: 3})
+	if im.At(5, 6).A != 0 || im.At(8, 8).A != 0 {
+		t.Fatal("ClearRect 没有清空目标区域")
+	}
+	if im.At(4, 6).A != 255 || im.At(9, 6).A != 255 || im.At(5, 9).A != 255 {
+		t.Fatal("ClearRect 清到了区域外")
+	}
+}

@@ -88,27 +88,27 @@ type Button struct {
 
 // ViewState 是工具条绘制需要的应用状态（只读）。
 type ViewState struct {
-	Tool      core.Tool
-	Color     core.Color
-	Width     float64
-	Opacity   float64
-	Pressure  bool
-	CanUndo   bool
-	CanRedo   bool
-	IsPen     bool
+	Tool         core.Tool
+	Color        core.Color
+	Width        float64
+	Opacity      float64
+	Pressure     bool
+	CanUndo      bool
+	CanRedo      bool
+	IsPen        bool
 	LastPressure float64
-	BrushName string
-	PenSource string
-	DPI       float64
+	BrushName    string
+	PenSource    string
+	DPI          float64
 	// ScreenW/ScreenH 是屏幕逻辑尺寸，用于把弹出面板钳制在屏幕内。
 	ScreenW float64
 	ScreenH float64
 	// 液化、网点、填充的参数，参数面板按当前工具显示对应行。
-	LiqStrength float64
-	LiqHardness float64
-	ToneScale   float64
-	ToneDensity float64
-	ToneAngle   float64
+	LiqStrength     float64
+	LiqHardness     float64
+	ToneScale       float64
+	ToneDensity     float64
+	ToneAngle       float64
 	BucketTolerance float64
 	// MosaicBlock 是马赛克的块边长（px），与画笔直径互相独立。
 	MosaicBlock float64
@@ -129,21 +129,21 @@ type Toolbar struct {
 	Theme   Theme
 	// SkipShadow 为真时不画投影，由调用方复用缓存好的阴影层。
 	SkipShadow bool
-	widthRow core.Rect
+	widthRow   core.Rect
 	opacityRow core.Rect
-	patterns  []core.Rect
+	patterns   []core.Rect
 	// selPill 是选中工具连同内联参数整块的灰色胶囊区域。
 	selPill core.Rect
 	// paramAnchor 是当前工具按钮的矩形，参数面板贴着它弹出。
 	paramAnchor core.Rect
-	titleRow core.Rect
+	titleRow    core.Rect
 	// Popup 是当前展开的弹出面板（PopupNone/Width/Opacity/Params）。
 	Popup     int
 	popupRect core.Rect
 	// popupS / popupRowH / popupPad 记录弹出面板的行高参数，命中按行号换算。
-	popupS    float64
-	popupRowH int
-	popupPad  int
+	popupS     float64
+	popupRowH  int
+	popupPad   int
 	popupRowsN int
 }
 
@@ -276,6 +276,7 @@ func paramBlock(tool core.Tool, s float64) ([]scrubSpec, int) {
 		return []scrubSpec{
 			{ParamToneDiameter, 58 * s},
 			{ParamToneScale, 46 * s},
+			{ParamToneDensity, 50 * s},
 		}, 0
 	case core.ToolBucket:
 		return []scrubSpec{{ParamBucketTolerance, 36 * s}}, 0
@@ -294,6 +295,9 @@ func scrubValueText(key ParamKey, st ViewState) string {
 		return f1(st.ToneDiameter)
 	case ParamToneScale:
 		return f2(st.ToneScale)
+	case ParamToneDensity:
+		// 第三个内联数值是密度；加“密”前缀，避免和比例/直径混在一起。
+		return "密" + itoa(int(st.ToneDensity+0.5))
 	case ParamBucketTolerance:
 		return itoa(int(st.BucketTolerance*100 + 0.5))
 	case ParamLiquifyDiameter:

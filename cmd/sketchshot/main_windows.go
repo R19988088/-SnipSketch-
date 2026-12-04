@@ -29,6 +29,7 @@ const helpText = `速写截图 SketchShot — 带压感的截图标注工具
   T 文字   H 高亮   K 马赛克 N 序号   X 橡皮
   Ctrl+Z 撤销   Ctrl+Shift+Z / Ctrl+Y 重做
   [ ] 调整笔宽
+  网点工具：左右拖动工具条里的“密”数值，已画的同图样网点会按原笔迹重放
   Enter 完成并复制   Esc 取消
 
 输出:

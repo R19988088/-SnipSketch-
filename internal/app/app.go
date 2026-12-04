@@ -76,8 +76,11 @@ type App struct {
 	MosaicBlock float64
 	// TonePattern 是网屏图样（1..6），与 core.TonePresets 对应。
 	TonePattern int
-	Pressure    bool
-	PS          core.PressureSettings
+	// ToneProfiles 是六种网屏各自的参数；拖动密度/比例/角度时只改当前图样这一份。
+	// 已画好的同图样网点会按新参数原地重放，不需要重新画。
+	ToneProfiles [6]core.ToneProfile
+	Pressure     bool
+	PS           core.PressureSettings
 	// PenSource 是当前压感链路，显示在 HUD 和笔尖旁，方便确认走的 WinTab 还是 Windows Ink。
 	PenSource string
 
@@ -197,6 +200,17 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 		Toolbar:         ui.Toolbar{Theme: ui.PicSSSTheme()},
 		ShowToolbar:     false,
 		PenSource:       "Ink",
+	}
+	for i := range a.ToneProfiles {
+		if i < len(core.TonePresets) {
+			a.ToneProfiles[i] = core.TonePresets[i]
+		}
+	}
+	// 旧设置只记录当前图样的一份参数；启动时把它覆盖到对应图样，其余图样保持默认。
+	if idx := a.TonePattern - 1; idx >= 0 && idx < len(a.ToneProfiles) {
+		a.ToneProfiles[idx].Density = a.ToneDensity
+		a.ToneProfiles[idx].Angle = a.ToneAngle
+		a.ToneProfiles[idx].Scale = a.ToneScale
 	}
 	return a
 }
@@ -886,6 +900,104 @@ func unionBox(a, b core.Rect) core.Rect {
 	return core.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
 }
 
+// applyToneProfileValue 修改当前网屏图样的参数，并把已画好的同图样网点重放。
+// 网点 Item 保存的是笔迹几何 + 参数，密度变化不需要重新落笔。
+func (a *App) applyToneProfileValue(key ui.ParamKey, value float64) {
+	idx := a.TonePattern - 1
+	if idx < 0 || idx >= len(a.ToneProfiles) {
+		return
+	}
+	prof := a.ToneProfiles[idx]
+	switch key {
+	case ui.ParamToneDensity:
+		value = clampF(value, 1, 100)
+		prof.Density = value
+		a.ToneDensity = value
+	case ui.ParamToneScale:
+		value = clampF(value, 0.1, 8)
+		prof.Scale = value
+		a.ToneScale = value
+	case ui.ParamToneAngle:
+		value = clampF(value, 0, 180)
+		prof.Angle = value
+		a.ToneAngle = value
+	default:
+		return
+	}
+	prof.Pattern = a.TonePattern
+	a.ToneProfiles[idx] = prof
+	a.retoneToneItems(a.TonePattern)
+}
+
+// retoneToneItems 只改当前图样的网点 Item，然后重放这些 Item 的旧包围盒。
+// 其他图样、其他工具都不动，避免调一次密度把整张 4K 标注层重建。
+func (a *App) retoneToneItems(pattern int) {
+	if a.Layer == nil || pattern < 1 || pattern > len(a.ToneProfiles) {
+		return
+	}
+	prof := a.ToneProfiles[pattern-1]
+	affected := core.Rect{}
+	changed := false
+	for i := range a.Items {
+		it := &a.Items[i]
+		if it.Tool != core.ToolTone || !it.ToneSet || it.TonePattern != pattern {
+			continue
+		}
+		if it.ToneDensity == prof.Density && it.ToneAngle == prof.Angle && it.ToneScale == prof.Scale {
+			continue
+		}
+		it.ToneDensity = prof.Density
+		it.ToneAngle = prof.Angle
+		it.ToneScale = prof.Scale
+		it.ToneSet = true
+		affected = unionBox(affected, it.Box)
+		changed = true
+	}
+	if !changed || affected.Empty() {
+		return
+	}
+	a.repaintItemsInRect(affected)
+}
+
+// repaintItemsInRect 清掉一块区域后按原顺序重放与之相交的 Item。
+// 这样被网点压暗/替换的旧像素会真正恢复，而不是在旧网点上再叠一层。
+func (a *App) repaintItemsInRect(r core.Rect) {
+	if a.Layer == nil || !a.Layer.Valid() {
+		return
+	}
+	r = r.Expand(2).Intersect(a.Layer.Bounds())
+	if r.Empty() {
+		return
+	}
+	// 油漆桶/液化依赖整层历史状态，局部重放会得到错误结果；退回整层重建。
+	if !a.canReplayToneRect(r) {
+		a.rebuild()
+		return
+	}
+	a.Layer.ClearRect(r)
+	for i := range a.Items {
+		b := core.ItemBounds(&a.Items[i], a.TextR)
+		if b.Intersect(r).Empty() {
+			continue
+		}
+		core.RenderItem(&a.Items[i], a.Layer, a.Src, a.TextR)
+	}
+	a.layerEmpty = len(a.Items) == 0
+	a.Invalidate(r.Add(a.Sel.X, a.Sel.Y, 0, 0))
+}
+
+func (a *App) canReplayToneRect(r core.Rect) bool {
+	for i := range a.Items {
+		switch a.Items[i].Tool {
+		case core.ToolBucket, core.ToolLiquify:
+			if !core.ItemBounds(&a.Items[i], a.TextR).Intersect(r).Empty() {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (a *App) updateDragItem(p core.Pt) {
 	if a.curItem == nil {
 		return
@@ -971,10 +1083,13 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 	}
 	switch h.Kind {
 	case ui.HitPattern:
-		// 六个网屏预设：图样 + 该预设的密度/角度/缩放
+		// 六个网屏预设：切换到该图样，并恢复它上一次调整过的密度/角度/比例。
 		if h.Row >= 0 && h.Row < len(core.TonePresets) {
 			p := core.TonePresets[h.Row]
-			a.TonePattern = p.Pattern
+			if h.Row < len(a.ToneProfiles) {
+				p = a.ToneProfiles[h.Row]
+			}
+			a.TonePattern = h.Row + 1
 			a.ToneDensity = p.Density
 			a.ToneAngle = p.Angle
 			a.ToneScale = p.Scale
@@ -1096,11 +1211,11 @@ func (a *App) applyPopupValue() {
 	case ui.ParamLiquifyHardness:
 		a.LiqHardness = v
 	case ui.ParamToneScale:
-		a.ToneScale = v
+		a.applyToneProfileValue(ui.ParamToneScale, v)
 	case ui.ParamToneDensity:
-		a.ToneDensity = v
+		a.applyToneProfileValue(ui.ParamToneDensity, v)
 	case ui.ParamToneAngle:
-		a.ToneAngle = v
+		a.applyToneProfileValue(ui.ParamToneAngle, v)
 	case ui.ParamBucketTolerance:
 		a.BucketTolerance = v
 	default:
@@ -1118,6 +1233,8 @@ func scrubStartValue(key ui.ParamKey, st ui.ViewState) float64 {
 		return st.ToneDiameter
 	case ui.ParamToneScale:
 		return st.ToneScale
+	case ui.ParamToneDensity:
+		return st.ToneDensity
 	case ui.ParamBucketTolerance:
 		return st.BucketTolerance * 100
 	case ui.ParamLiquifyDiameter:
@@ -1133,6 +1250,8 @@ func scrubStep(key ui.ParamKey) float64 {
 		return 0.1
 	case ui.ParamToneScale:
 		return 0.05
+	case ui.ParamToneDensity:
+		return 1
 	case ui.ParamBucketTolerance, ui.ParamLiquifyDiameter:
 		return 1
 	}
@@ -1146,6 +1265,8 @@ func scrubClamp(key ui.ParamKey, v float64) float64 {
 		return clampF(v, 0.1, 64)
 	case ui.ParamToneScale:
 		return clampF(v, 0.1, 8)
+	case ui.ParamToneDensity:
+		return clampF(v, 1, 100)
 	case ui.ParamBucketTolerance:
 		return clampF(v, 0, 10)
 	case ui.ParamLiquifyDiameter:
@@ -1162,7 +1283,11 @@ func (a *App) applyScrub(key ui.ParamKey, v float64) {
 	case ui.ParamToneDiameter:
 		a.ToneDiameter = v
 	case ui.ParamToneScale:
-		a.ToneScale = v
+		a.applyToneProfileValue(ui.ParamToneScale, v)
+	case ui.ParamToneDensity:
+		a.applyToneProfileValue(ui.ParamToneDensity, v)
+	case ui.ParamToneAngle:
+		a.applyToneProfileValue(ui.ParamToneAngle, v)
 	case ui.ParamBucketTolerance:
 		a.BucketTolerance = v / 100
 	case ui.ParamLiquifyDiameter:

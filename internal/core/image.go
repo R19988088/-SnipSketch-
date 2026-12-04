@@ -146,6 +146,21 @@ func (im *Image) Clear() {
 	clear(im.Pix)
 }
 
+// ClearRect 把矩形区域清成透明。用于网点参数改动后只重放受影响区域。
+func (im *Image) ClearRect(r Rect) {
+	if !im.Valid() {
+		return
+	}
+	r = r.Intersect(im.ClipRect())
+	if r.Empty() {
+		return
+	}
+	for y := r.Y; y < r.Bottom(); y++ {
+		row := im.Pix[y*im.W+r.X : y*im.W+r.Right()]
+		clear(row)
+	}
+}
+
 // CopyFrom 把 src 的 rect 区域拷到 dst 的 (dx,dy)，忽略 alpha，直接覆盖。
 func (im *Image) CopyFrom(src *Image, r Rect, dx, dy int) {
 	clip := im.ClipRect()

@@ -55,10 +55,22 @@ func TestToolbarMatchesPicSSSBoardAndFits(t *testing.T) {
 	if len(tb.patterns) != 6 {
 		t.Fatalf("网点选中时网样 %d 个，期望 6", len(tb.patterns))
 	}
+	if !hasParam(tb, ParamToneDensity) {
+		t.Fatal("网点工具条缺少可后调的密度数值")
+	}
 	t.Logf("buttons=%d panel=%dx%d", len(tb.Buttons), tb.Bounds.W, tb.Bounds.H)
 	if tb.Bounds.W > 1200 {
 		t.Fatalf("面板过宽 %d", tb.Bounds.W)
 	}
+}
+
+func hasParam(tb Toolbar, key ParamKey) bool {
+	for _, b := range tb.Buttons {
+		if b.Hit.Kind == HitScrub && b.Hit.Key == key {
+			return true
+		}
+	}
+	return false
 }
 
 func hasKind(tb Toolbar, kind HitKind) bool {
