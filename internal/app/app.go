@@ -278,7 +278,9 @@ func (a *App) UpdateToolbar() {
 	x := a.Sel.X + (a.Sel.W-w)/2
 	x = clampInt(x, 8, a.Screen.W-w-8)
 	y := a.Sel.Bottom() + gap
-	if y+h > a.Screen.H-8 {
+	// 选区一旦伸到屏幕下半段，优先放到选区上方。部分 DPI/多屏环境里
+	// Screen.H 和实际可见窗口高度不一致，单靠“y+h 超界”会把工具条算到屏幕外。
+	if a.Sel.Bottom() > a.Screen.H/2 || y+h > a.Screen.H-8 {
 		y = a.Sel.Y - h - gap
 	}
 	if y < 8 {
@@ -498,6 +500,8 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 			a.magBox = core.Rect{}
 			a.resetLayer()
 			a.UpdateToolbar()
+			// 拖选过程只补边缘，落定后再整体刷一次，清掉任何残留条带。
+			a.Invalidate(a.Sel)
 		}
 		return
 	}
@@ -1514,6 +1518,11 @@ func (a *App) invalidateSelectionDrag(old, nw core.Rect) {
 	edge := int(6 * s)
 	a.invalidateSelectionEdges(old, th, edge, s)
 	a.invalidateSelectionEdges(nw, th, edge, s)
+	// 选框变大时，新露出来的内部区域也要从冻结的 Screen 重画；
+	// 只失效边缘会留下上一帧的桌面条带（旧实现的实际问题）。
+	for _, r := range subtractRect(nw, old) {
+		a.InvalidateRaw(r)
+	}
 	for _, r := range subtractRect(old, nw) {
 		a.InvalidateRaw(r)
 	}

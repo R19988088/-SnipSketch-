@@ -37,6 +37,9 @@ const helpText = `速写截图 SketchShot — 带压感的截图标注工具
 `
 
 func main() {
+	// DPI 上下文必须在任何窗口/GetDpiForWindow 之前定下来；否则托盘进程会先
+	// 被系统固定成 DPI-unaware，截图窗口的坐标和 Screen 尺寸对不上。
+	winui.EnableDPIAwareness()
 	// 窗口必须和创建它的线程绑定：Go 的 goroutine 可能被调度到别的 OS 线程，
 	// 那样 GetMessage 会去等一个不属于该窗口的空消息队列，窗口就永久无响应。
 	runtime.LockOSThread()

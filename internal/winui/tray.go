@@ -7,8 +7,8 @@ import (
 	"runtime"
 	"sync/atomic"
 	"syscall"
-	"unsafe"
 	"time"
+	"unsafe"
 )
 
 // 托盘常驻入口。截图窗口由托盘菜单按需创建，退出菜单才结束进程。
@@ -18,8 +18,8 @@ const (
 	trayCallbackMessage = 0x8000 + 1 // WM_APP + 1
 	trayID              = 1
 
-	nimAdd    = 0
-	nimDelete = 2
+	nimAdd     = 0
+	nimDelete  = 2
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
@@ -35,18 +35,18 @@ const (
 )
 
 var (
-	pShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
-	pCreatePopupMenu  = user32.NewProc("CreatePopupMenu")
-	pAppendMenuW      = user32.NewProc("AppendMenuW")
-	pTrackPopupMenu   = user32.NewProc("TrackPopupMenu")
-	pDestroyMenu      = user32.NewProc("DestroyMenu")
-	pLoadIconW        = user32.NewProc("LoadIconW")
-	pCreateMutexW     = kernel32.NewProc("CreateMutexW")
-	pCloseHandle      = kernel32.NewProc("CloseHandle")
-	pGetCurrentThreadId = kernel32.NewProc("GetCurrentThreadId")
-	pGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
-	pAttachThreadInput = user32.NewProc("AttachThreadInput")
-	pGetForegroundWindow = user32.NewProc("GetForegroundWindow")
+	pShellNotifyIconW           = shell32.NewProc("Shell_NotifyIconW")
+	pCreatePopupMenu            = user32.NewProc("CreatePopupMenu")
+	pAppendMenuW                = user32.NewProc("AppendMenuW")
+	pTrackPopupMenu             = user32.NewProc("TrackPopupMenu")
+	pDestroyMenu                = user32.NewProc("DestroyMenu")
+	pLoadIconW                  = user32.NewProc("LoadIconW")
+	pCreateMutexW               = kernel32.NewProc("CreateMutexW")
+	pCloseHandle                = kernel32.NewProc("CloseHandle")
+	pGetCurrentThreadId         = kernel32.NewProc("GetCurrentThreadId")
+	pGetWindowThreadProcessId   = user32.NewProc("GetWindowThreadProcessId")
+	pAttachThreadInput          = user32.NewProc("AttachThreadInput")
+	pGetForegroundWindow        = user32.NewProc("GetForegroundWindow")
 	pSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
 )
 
@@ -74,9 +74,9 @@ type tray struct {
 }
 
 var (
-	trayInstance *tray
-	shotRunning  atomic.Bool
-	lastTrayShot atomic.Int64
+	trayInstance  *tray
+	shotRunning   atomic.Bool
+	lastTrayShot  atomic.Int64
 	trayClassName = "SketchShotTrayWnd"
 )
 
@@ -99,7 +99,11 @@ func trayWndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 	t := trayInstance
 	switch msg {
 	case trayCallbackMessage:
-		trayLog("tray callback lparam=0x%X", lparam)
+		// WM_MOUSEMOVE 会随鼠标在托盘图标上移动高频触发；逐条落盘会把消息循环拖慢，
+		// 只记录真正需要排查的点击/菜单事件。
+		if lparam != 0x0200 {
+			trayLog("tray callback lparam=0x%X", lparam)
+		}
 		switch lparam {
 		case wmRButtonUp, 0x007B: // WM_CONTEXTMENU
 			t.showMenu()
@@ -186,7 +190,7 @@ func trayMenuWndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 }
 
 type trayMenuMetric struct {
-	scale float64
+	scale    float64
 	w, itemH int
 }
 
@@ -311,7 +315,8 @@ func paintTrayMenu(hwnd uintptr) {
 	}
 }
 
-func (t *tray) removeIcon() {	t.nid.Flags = 0
+func (t *tray) removeIcon() {
+	t.nid.Flags = 0
 	pShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&t.nid)))
 }
 
@@ -400,7 +405,7 @@ func RunTray() error {
 	t := &tray{hwnd: hwnd}
 	trayInstance = t
 	// 0 尺寸放到屏幕外，只为让托盘菜单能拿到前台焦点，不会出现在任务栏。
-	pShowWindow.Call(hwnd, 8) // SW_SHOWNA
+	pShowWindow.Call(hwnd, 8)                       // SW_SHOWNA
 	pSetLayeredWindowAttributes.Call(hwnd, 0, 0, 2) // LWA_ALPHA=2，全透明
 	t.nid = notifyIconData{
 		HWnd:            hwnd,
@@ -427,4 +432,3 @@ func RunTray() error {
 		pDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
 }
-

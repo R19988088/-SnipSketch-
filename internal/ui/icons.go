@@ -1,8 +1,6 @@
 package ui
 
 import (
-	"math"
-
 	"sketchshot/internal/core"
 )
 
@@ -26,17 +24,17 @@ func drawToolIcon(im *core.Image, tool core.Tool, cx, cy, size float64, c core.C
 	case core.ToolWatercolor:
 		// 水滴笔头 + 湿边
 		im.FillPolygon([]core.Pt{
-			{cx, cy - 8.2 * u},
-			{cx + 5.2 * u, cy + 1.6 * u},
-			{cx + 3.2 * u, cy + 6.8 * u},
-			{cx - 3.2 * u, cy + 6.8 * u},
-			{cx - 5.2 * u, cy + 1.6 * u},
+			{cx, cy - 8.2*u},
+			{cx + 5.2*u, cy + 1.6*u},
+			{cx + 3.2*u, cy + 6.8*u},
+			{cx - 3.2*u, cy + 6.8*u},
+			{cx - 5.2*u, cy + 1.6*u},
 		}, core.RGBA(c.R, c.G, c.B, 150))
 		im.StrokeCircle(cx, cy+2.6*u, 3.6*u, lw, core.RGBA(c.R, c.G, c.B, 210))
 
 	case core.ToolFineliner:
 		// 细笔尖 + 笔杆
-		im.FillPolygon([]core.Pt{{cx, cy + 8.4 * u}, {cx - 1.2*u, cy + 2.2 * u}, {cx + 1.2*u, cy + 2.2 * u}}, c)
+		im.FillPolygon([]core.Pt{{cx, cy + 8.4*u}, {cx - 1.2*u, cy + 2.2*u}, {cx + 1.2*u, cy + 2.2*u}}, c)
 		im.StrokeRoundRectF(core.FRect{cx - 1.9*u, cy - 8*u, 3.8 * u, 10.4 * u}, 1.6*u, lw, c)
 
 	case core.ToolRect:
@@ -61,15 +59,27 @@ func drawToolIcon(im *core.Image, tool core.Tool, cx, cy, size float64, c core.C
 		im.FillPolygon([]core.Pt{b, p1, p2}, c)
 
 	case core.ToolPen:
-		// 笔尖
-		im.FillPolygon([]core.Pt{{cx, cy + 8*u}, {cx - 3.6*u, cy + 1.4*u}, {cx + 3.6*u, cy + 1.4*u}}, c)
-		im.FillCircle(cx, cy+1.4*u, 1.5*u, c)
-		im.StrokeRoundRectF(core.FRect{cx - 2.6*u, cy - 8*u, 5.2 * u, 8.4 * u}, 2.2*u, lw, c)
+		// 扁平画笔：笔杆 + 金属箍 + 宽笔头，对齐 picSSS 工具条的第一枚画笔图标。
+		im.StrokeRoundRectF(core.FRect{cx - 1.7*u, cy - 8.8*u, 3.4 * u, 6.2 * u}, 1.2*u, lw, c)
+		im.StrokeRoundRectF(core.FRect{cx - 4.8*u, cy - 2.8*u, 9.6 * u, 3.2 * u}, 1.1*u, lw, c)
+		im.FillPolygon([]core.Pt{
+			{cx - 4.8*u, cy + 0.4*u},
+			{cx + 4.8*u, cy + 0.4*u},
+			{cx + 3.2*u, cy + 6.8*u},
+			{cx - 3.2*u, cy + 6.8*u},
+		}, core.RGBA(c.R, c.G, c.B, 120))
+		im.StrokePolyline([]core.Pt{
+			{cx - 4.8*u, cy + 0.4*u},
+			{cx - 3.2*u, cy + 6.8*u},
+			{cx + 3.2*u, cy + 6.8*u},
+			{cx + 4.8*u, cy + 0.4*u},
+		}, lw, c)
 
 	case core.ToolPencil:
-		im.StrokeSegment(core.Pt{cx - 4.4*u, cy + 7.4*u}, core.Pt{cx + 4.6*u, cy - 6.4*u}, 5.2*u, c)
-		im.FillPolygon([]core.Pt{{cx - 6.4*u, cy + 8.2*u}, {cx - 2.6*u, cy + 7.2*u}, {cx - 5.6*u, cy + 4.4*u}}, c)
-		im.StrokeSegment(core.Pt{cx + 2.6*u, cy - 8.2*u}, core.Pt{cx + 6.0*u, cy - 4.8*u}, 2.4*u, core.RGBA(c.R, c.G, c.B, 150))
+		// 细铅笔：斜笔杆 + 笔尖 + 浅色橡皮头
+		im.StrokeSegment(core.Pt{cx - 4.6*u, cy + 7.4*u}, core.Pt{cx + 4.8*u, cy - 6.8*u}, 4.0*u, core.RGBA(c.R, c.G, c.B, 210))
+		im.FillPolygon([]core.Pt{{cx - 6.6*u, cy + 8.4*u}, {cx - 2.8*u, cy + 7.4*u}, {cx - 5.8*u, cy + 4.6*u}}, c)
+		im.StrokeSegment(core.Pt{cx + 2.8*u, cy - 8.2*u}, core.Pt{cx + 6.2*u, cy - 4.8*u}, 2.0*u, core.RGBA(c.R, c.G, c.B, 120))
 
 	case core.ToolMarker:
 		im.StrokeSegment(core.Pt{cx - 5.6*u, cy + 6.2*u}, core.Pt{cx + 4.2*u, cy - 5.2*u}, 6.6*u, c)
@@ -94,36 +104,47 @@ func drawToolIcon(im *core.Image, tool core.Tool, cx, cy, size float64, c core.C
 		im.StrokeRoundRectF(core.FRect{cx - 7.6*u, cy - 1.4*u, 15.2 * u, 5.6 * u}, 1.4*u, 1.1*u, core.RGBA(c.R, c.G, c.B, 190))
 
 	case core.ToolBucket:
-		// 油漆桶：一个倒梯形桶身 + 底部一条淌下的色块
+		// 油漆桶：倒梯形桶身 + 顶部提手 + 右侧淌下的色块
 		im.FillPolygon([]core.Pt{
-			{cx - 6.2 * u, cy - 3.0 * u},
-			{cx + 6.2 * u, cy - 3.0 * u},
-			{cx + 3.8 * u, cy + 5.2 * u},
-			{cx - 3.8 * u, cy + 5.2 * u},
+			{cx - 6.2*u, cy - 3.0*u},
+			{cx + 6.2*u, cy - 3.0*u},
+			{cx + 3.8*u, cy + 5.2*u},
+			{cx - 3.8*u, cy + 5.2*u},
 		}, core.RGBA(c.R, c.G, c.B, 70))
-		im.StrokeSegment(core.Pt{cx - 6.2*u, cy - 3.0*u}, core.Pt{cx + 6.2*u, cy - 3.0*u}, lw, c)
-		im.StrokeSegment(core.Pt{cx + 6.2*u, cy - 3.0*u}, core.Pt{cx + 3.8*u, cy + 5.2*u}, lw, c)
-		im.StrokeSegment(core.Pt{cx + 3.8*u, cy + 5.2*u}, core.Pt{cx - 3.8*u, cy + 5.2*u}, lw, c)
-		im.StrokeSegment(core.Pt{cx - 3.8*u, cy + 5.2*u}, core.Pt{cx - 6.2*u, cy - 3.0*u}, lw, c)
+		im.StrokePolyline([]core.Pt{
+			{cx - 6.2*u, cy - 3.0*u},
+			{cx + 6.2*u, cy - 3.0*u},
+			{cx + 3.8*u, cy + 5.2*u},
+			{cx - 3.8*u, cy + 5.2*u},
+			{cx - 6.2*u, cy - 3.0*u},
+		}, lw, c)
+		im.StrokePolyline([]core.Pt{
+			{cx - 5.2*u, cy - 3.0*u},
+			{cx - 3.8*u, cy - 6.8*u},
+			{cx, cy - 7.8*u},
+			{cx + 3.8*u, cy - 6.8*u},
+			{cx + 5.2*u, cy - 3.0*u},
+		}, lw*0.85, c)
 		im.FillCircle(cx+7.6*u, cy+4.2*u, 2.2*u, core.RGBA(c.R, c.G, c.B, 200))
 
 	case core.ToolLiquify:
-		// 液化：三条被推弯的横线
-		for i := -1; i <= 1; i++ {
-			y := cy + float64(i)*4.2*u
-			pts := []core.Pt{}
-			for k := 0; k <= 8; k++ {
-				t := float64(k) / 8
-				pts = append(pts, core.Pt{
-					X: cx - 7.4*u + t*14.8*u,
-					Y: y - 2.6*u*math.Sin(math.Pi*t),
-				})
-			}
-			im.StrokePolyline(pts, lw, c)
+		// 液化：一滴水，和 picSSS 的液化图标一致
+		drop := []core.Pt{
+			{cx, cy - 8.6*u},
+			{cx + 4.2*u, cy - 1.8*u},
+			{cx + 4.6*u, cy + 3.6*u},
+			{cx + 1.6*u, cy + 7.4*u},
+			{cx - 1.6*u, cy + 7.4*u},
+			{cx - 4.6*u, cy + 3.6*u},
+			{cx - 4.2*u, cy - 1.8*u},
 		}
+		im.FillPolygon(drop, core.RGBA(c.R, c.G, c.B, 55))
+		im.StrokePolyline(append(drop, drop[0]), lw, c)
+		im.StrokeSegment(core.Pt{cx - 1.8*u, cy + 1.0*u}, core.Pt{cx - 1.2*u, cy + 4.2*u}, lw*0.8, core.RGBA(c.R, c.G, c.B, 150))
 
 	case core.ToolTone:
-		// 网点：45° 排布的 2×2 实心点
+		// 网点：外圈 + 2×2 点，和 picSSS 网点按钮同构
+		im.StrokeCircle(cx, cy, 8.0*u, lw, c)
 		pitch := 4.4 * u
 		for gy := -1; gy <= 1; gy += 2 {
 			for gx := -1; gx <= 1; gx += 2 {
@@ -131,7 +152,7 @@ func drawToolIcon(im *core.Image, tool core.Tool, cx, cy, size float64, c core.C
 				oy := float64(gy) * pitch / 2
 				px := cx + ox*0.7071068 - oy*0.7071068
 				py := cy + ox*0.7071068 + oy*0.7071068
-				im.FillCircle(px, py, 2.1*u, c)
+				im.FillCircle(px, py, 1.35*u, c)
 			}
 		}
 
@@ -153,15 +174,16 @@ func drawToolIcon(im *core.Image, tool core.Tool, cx, cy, size float64, c core.C
 		im.StrokeSegment(core.Pt{cx - 2.2*u, cy + 4.4*u}, core.Pt{cx + 3.4*u, cy + 4.4*u}, lw, c)
 
 	case core.ToolEraser:
-		im.FillPolygon([]core.Pt{
-			{cx - 6.4 * u, cy + 3.2 * u},
-			{cx - 1.2 * u, cy - 6.4 * u},
-			{cx + 6.6 * u, cy - 1.6 * u},
-			{cx + 1.6 * u, cy + 6.8 * u},
-		}, core.RGBA(c.R, c.G, c.B, 90))
-		im.StrokeSegment(core.Pt{cx - 6.4*u, cy + 3.2*u}, core.Pt{cx + 1.6*u, cy + 6.8*u}, lw, c)
-		im.StrokeSegment(core.Pt{cx - 1.2*u, cy - 6.4*u}, core.Pt{cx - 6.4*u, cy + 3.2*u}, lw, c)
-		im.StrokeSegment(core.Pt{cx + 6.6*u, cy - 1.6*u}, core.Pt{cx + 1.6*u, cy + 6.8*u}, lw, c)
+		// 橡皮：只画外轮廓 + 很浅的透明面，避免图标比 picSSS 更“实”。
+		poly := []core.Pt{
+			{cx - 6.4*u, cy + 3.2*u},
+			{cx - 1.2*u, cy - 6.4*u},
+			{cx + 6.6*u, cy - 1.6*u},
+			{cx + 1.6*u, cy + 6.8*u},
+		}
+		im.FillPolygon(poly, core.RGBA(c.R, c.G, c.B, 55))
+		im.StrokePolyline(append(poly, poly[0]), lw, c)
+		im.StrokeSegment(core.Pt{cx - 4.2*u, cy + 3.2*u}, core.Pt{cx + 3.6*u, cy - 0.6*u}, lw*0.8, core.RGBA(c.R, c.G, c.B, 150))
 	}
 }
 
@@ -207,11 +229,11 @@ func drawActionIcon(im *core.Image, kind HitKind, cx, cy, size float64, c core.C
 		}
 		// 用更直观的两段折线：上弧 + 回到中心
 		im.StrokePolyline([]core.Pt{
-			{cx + dir * 1.0 * u, cy + 5.2 * u},
-			{cx + dir * -4.6 * u, cy + 5.2 * u},
-			{cx + dir * -4.6 * u, cy - 1.4 * u},
-			{cx + dir * 2.2 * u, cy - 1.4 * u},
-			{cx + dir * 4.6 * u, cy - 3.6 * u},
+			{cx + dir*1.0*u, cy + 5.2*u},
+			{cx + dir*-4.6*u, cy + 5.2*u},
+			{cx + dir*-4.6*u, cy - 1.4*u},
+			{cx + dir*2.2*u, cy - 1.4*u},
+			{cx + dir*4.6*u, cy - 3.6*u},
 		}, lw, c)
 		im.FillPolygon([]core.Pt{
 			{cx + dir*6.4*u, cy - 6.0*u},
@@ -226,17 +248,17 @@ func drawActionIcon(im *core.Image, kind HitKind, cx, cy, size float64, c core.C
 		im.FillPolygon([]core.Pt{{cx, cy + 6.2*u}, {cx - 3.4*u, cy + 1.2*u}, {cx + 3.4*u, cy + 1.2*u}}, c)
 		im.StrokeSegment(core.Pt{cx - 5.4*u, cy + 7.4*u}, core.Pt{cx + 5.4*u, cy + 7.4*u}, lw, c)
 	case HitPin:
-		im.FillCircle(cx, cy - 3.2*u, 4.4*u, core.RGBA(c.R, c.G, c.B, 150))
+		im.FillCircle(cx, cy-3.2*u, 4.4*u, core.RGBA(c.R, c.G, c.B, 150))
 		im.StrokeSegment(core.Pt{cx, cy + 1.0*u}, core.Pt{cx, cy + 7.0*u}, lw, c)
 	case HitClear:
 		// 垃圾桶：桶身 + 盖子 + 提手
 		im.StrokeSegment(core.Pt{cx - 5.6*u, cy - 4.6*u}, core.Pt{cx + 5.6*u, cy - 4.6*u}, lw, c)
 		im.StrokeSegment(core.Pt{cx - 2.2*u, cy - 7.0*u}, core.Pt{cx + 2.2*u, cy - 7.0*u}, lw, c)
 		im.StrokePolyline([]core.Pt{
-			{cx - 4.6 * u, cy - 3.0 * u},
-			{cx - 3.4 * u, cy + 7.0 * u},
-			{cx + 3.4 * u, cy + 7.0 * u},
-			{cx + 4.6 * u, cy - 3.0 * u},
+			{cx - 4.6*u, cy - 3.0*u},
+			{cx - 3.4*u, cy + 7.0*u},
+			{cx + 3.4*u, cy + 7.0*u},
+			{cx + 4.6*u, cy - 3.0*u},
 		}, lw, c)
 		im.StrokeSegment(core.Pt{cx, cy - 1.0*u}, core.Pt{cx, cy + 4.8*u}, lw*0.8, c)
 	case HitCancel:

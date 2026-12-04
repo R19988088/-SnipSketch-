@@ -52,7 +52,7 @@ func newPopupWindow(owner uintptr) (*popupWindow, error) {
 		uintptr(unsafe.Pointer(utf16Ptr(popupClassName))),
 		uintptr(unsafe.Pointer(utf16Ptr(""))),
 		wsPopup,
-		0, 0, 1, 1, 0, 0, hInst, 0,
+		0, 0, 1, 1, owner, 0, hInst, 0,
 	)
 	if hwnd == 0 {
 		return nil, fmt.Errorf("CreateWindowExW(popup) 失败: %v", err)

@@ -57,7 +57,7 @@ func newToolbarWindow(owner uintptr) (*toolbarWindow, error) {
 		uintptr(unsafe.Pointer(utf16Ptr(toolbarClassName))),
 		uintptr(unsafe.Pointer(utf16Ptr(""))),
 		wsPopup,
-		0, 0, 1, 1, 0, 0, hInst, 0,
+		0, 0, 1, 1, owner, 0, hInst, 0,
 	)
 	if hwnd == 0 {
 		return nil, fmt.Errorf("CreateWindowExW(toolbar) 失败: %v", err)
@@ -185,6 +185,13 @@ func (t *toolbarWindow) place(box core.Rect) {
 	pSetWindowPos.Call(t.hwnd, hwndTopmost,
 		uintptr(int32ToUintptr(box.X)), uintptr(int32ToUintptr(box.Y)),
 		uintptr(box.W), uintptr(box.H), 0x0010) // SWP_NOACTIVATE
+	// 全屏覆盖层和工具条同为 TOPMOST 时，新建的 TOPMOST 窗不保证一定压在旧窗上面。
+	// 把 owner 显式摆到工具条下面，工具条才不会被全屏覆盖层盖住。
+	if t.owner != 0 {
+		const swpNoMove, swpNoSize, swpNoActivate = 0x0002, 0x0001, 0x0010
+		pSetWindowPos.Call(t.owner, t.hwnd, 0, 0, 0, 0,
+			swpNoMove|swpNoSize|swpNoActivate)
+	}
 }
 
 // createRoundRectRgn 用面板矩形左上角为原点建一个圆角区域。

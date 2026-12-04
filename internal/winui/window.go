@@ -87,10 +87,8 @@ func init() {
 
 func NewWindow() (*Window, error) {
 	TraceInit()
-	// per-monitor-v2 DPI 感知：所有坐标都是物理像素，和数位板坐标同一套。
-	if err := pSetProcessDpiAwarenessContext.Find(); err == nil {
-		pSetProcessDpiAwarenessContext.Call(uintptr(0xFFFFFFFFFFFFFFFC))
-	}
+	// DPI 感知已在进程启动时统一设置，这里不再重复（过早调用 GetDpiForWindow
+	// 会把上下文固定成 unaware，和 Screen 的物理尺寸打架）。
 	dpi := SystemDPI()
 	im, vx, vy, err := CaptureScreen()
 	if err != nil {
@@ -98,11 +96,18 @@ func NewWindow() (*Window, error) {
 	}
 	vw, vh := im.W, im.H
 
-	// 单例：上一次没退干净的覆盖窗口会挡住整个桌面，启动时先把它关掉，避免叠加
+	// 单例：上一次没退干净的覆盖窗口会挡住整个桌面，启动时先把它关掉，避免叠加。
+	// 旧实现固定 sleep 500ms，会把每次托盘截图都拖慢半秒；改成最多 300ms 的短轮询。
 	if old, _, _ := pFindWindowW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(className)))); old != 0 {
 		tracef("closing stale overlay %v", old)
 		pPostMessageW.Call(old, wmClose, 0, 0)
-		time.Sleep(500 * time.Millisecond)
+		for i := 0; i < 15; i++ {
+			time.Sleep(20 * time.Millisecond)
+			old, _, _ = pFindWindowW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(className))))
+			if old == 0 {
+				break
+			}
+		}
 	}
 
 	w := &Window{
@@ -110,8 +115,9 @@ func NewWindow() (*Window, error) {
 		app:  app.New(im, vx, vy, dpi),
 		text: NewGdiText(dpi),
 	}
-	// 工具条走独立窗口，主覆盖层不再合成它，投影交给系统
-	w.app.ToolbarOnSeparateWindow = true
+	// 工具条直接合成在全屏覆盖层里。独立 TOPMOST 小窗在部分 DPI/多屏环境会被
+	// 主覆盖层压住，表现为工具条“存在但看不见”；内部合成更稳，也省一层建窗开销。
+	w.app.ToolbarOnSeparateWindow = false
 	w.app.OnText = w.askText
 	w.app.TextR = w.text
 	w.app.OnCancel = func() { w.close() }
@@ -167,19 +173,6 @@ func NewWindow() (*Window, error) {
 	}
 	w.hwnd = hwnd
 	activeWindow = w
-	// 工具条窗口要挂在主窗口上方，等主窗口 hwnd 有了再建
-	if tb, err := newToolbarWindow(hwnd); err == nil {
-		w.tbWin = tb
-	} else {
-		// 建不出独立窗口时退回主覆盖层合成，功能不受影响
-		w.app.ToolbarOnSeparateWindow = false
-		tracef("toolbar window failed: %v", err)
-	}
-	if pw, err := newPopupWindow(hwnd); err == nil {
-		w.ppWin = pw
-	} else {
-		tracef("popup window failed: %v", err)
-	}
 	tracef("stage hwnd ok")
 
 	// 指针消息：让鼠标也走 WM_POINTER，统一从 GetPointerPenInfo 拿压感。
@@ -328,10 +321,26 @@ func (w *Window) refresh() {
 // syncToolbar 把工具条位图与位置同步到独立窗口。
 // 工具条隐藏（未选区）时窗口一并隐藏，避免空窗口留在屏幕上。
 func (w *Window) syncToolbar() {
-	if w.app == nil {
+	if w.app == nil || !w.app.ToolbarOnSeparateWindow {
 		return
 	}
 	box, panel, popup := w.app.ToolbarBox()
+	if !box.Empty() && w.tbWin == nil {
+		if tb, err := newToolbarWindow(w.hwnd); err == nil {
+			w.tbWin = tb
+		} else {
+			w.app.ToolbarOnSeparateWindow = false
+			w.app.InvalidateAll()
+			tracef("toolbar window failed: %v", err)
+		}
+	}
+	if !popup.Empty() && w.ppWin == nil {
+		if pw, err := newPopupWindow(w.hwnd); err == nil {
+			w.ppWin = pw
+		} else {
+			tracef("popup window failed: %v", err)
+		}
+	}
 	if w.tbWin != nil {
 		w.tbWin.set(box, panel, w.app.ProgramImage(), w.app.ProgVersion, w.dpi)
 	}
