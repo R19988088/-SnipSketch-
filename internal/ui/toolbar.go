@@ -230,6 +230,15 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 		cx += grp - gap
 	}
 
+	// 色板：七色固定色，点一下直接切换当前标注颜色。
+	sy := cy + (btn-sw)/2
+	for i, c := range core.Palette {
+		r := core.Rect{int(cx), int(sy), int(sw), int(sw)}
+		t.Buttons = append(t.Buttons, Button{Rect: r, Hit: Hit{Kind: HitColor, Color: c, Row: i}})
+		cx += sw + swg
+	}
+	cx += grp - swg
+
 	// 收尾：清空（垃圾桶）与保存
 	for _, h := range []HitKind{HitClear, HitSave} {
 		t.Buttons = append(t.Buttons, Button{

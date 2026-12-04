@@ -30,6 +30,18 @@ func TestToolbarMatchesPicSSSBoardAndFits(t *testing.T) {
 	if !hasKind(tb, HitClear) || !hasKind(tb, HitSave) {
 		t.Fatal("缺少清空或保存按钮")
 	}
+	if !hasKind(tb, HitColor) {
+		t.Fatal("缺少颜色选择色板")
+	}
+	colorCount := 0
+	for _, b := range tb.Buttons {
+		if b.Hit.Kind == HitColor {
+			colorCount++
+		}
+	}
+	if colorCount != len(core.Palette) {
+		t.Fatalf("色板 %d 个，期望 %d 个", colorCount, len(core.Palette))
+	}
 	if len(tb.patterns) != 0 {
 		t.Fatalf("非网点工具不该有网样，实际 %d 个", len(tb.patterns))
 	}

@@ -15,13 +15,13 @@ import (
 )
 
 const (
-	className  = "SketchShotOverlayWindow"
-	wmAppPaint = 0x8001 // WM_APP + 1：Run 启动时自绘一次，兜底系统不发 WM_PAINT 的情况
-	wmSetFocus = 0x0007
-	wmSetCursor     = 0x0020
-	wmActivate       = 0x0006
-	wmClose          = 0x0010
-	gwlpUserData     = -21
+	className    = "SketchShotOverlayWindow"
+	wmAppPaint   = 0x8001 // WM_APP + 1：Run 启动时自绘一次，兜底系统不发 WM_PAINT 的情况
+	wmSetFocus   = 0x0007
+	wmSetCursor  = 0x0020
+	wmActivate   = 0x0006
+	wmClose      = 0x0010
+	gwlpUserData = -21
 )
 
 type paintStruct struct {
@@ -34,15 +34,15 @@ type paintStruct struct {
 }
 
 type Window struct {
-	hwnd uintptr
-	app  *app.App
+	hwnd           uintptr
+	app            *app.App
 	vx, vy, vw, vh int
-	dpi  float64
+	dpi            float64
 
-	back   *core.Image
-	backDC uintptr
+	back    *core.Image
+	backDC  uintptr
 	backBmp uintptr
-	oldBmp uintptr
+	oldBmp  uintptr
 
 	// tbWin 是工具条的独立顶层窗口，投影由系统画（CS_DROPSHADOW）。
 	tbWin *toolbarWindow
@@ -285,7 +285,7 @@ func (w *Window) Run() {
 
 func (w *Window) invalidate() {
 	if w.app != nil {
-		w.app.InvalidateAll()
+		w.app.InvalidateChrome()
 	}
 	w.refresh()
 }
@@ -296,24 +296,30 @@ func (w *Window) refresh() {
 		return
 	}
 	t0 := time.Now()
-	r := w.app.Commit()
+	rects := w.app.CommitRects()
 	if d := time.Since(t0); d > 15*time.Millisecond {
-		tracef("SLOW Commit %v dirty=%v", d.Round(time.Microsecond), r)
+		if len(rects) > 0 {
+			tracef("SLOW Commit %v rects=%d first=%v", d.Round(time.Microsecond), len(rects), rects[0])
+		} else {
+			tracef("SLOW Commit %v rects=0", d.Round(time.Microsecond))
+		}
 	}
 	if w.paintPending {
 		w.paintPending = false
 		pKillTimer.Call(w.hwnd, 1)
 	}
-	if r.Empty() {
+	if len(rects) == 0 {
 		w.syncToolbar()
 		return
 	}
 	hdc, _, _ := pGetDC.Call(w.hwnd)
 	t1 := time.Now()
-	w.blit(hdc, r)
+	for _, r := range rects {
+		w.blit(hdc, r)
+	}
 	pReleaseDC.Call(w.hwnd, hdc)
 	if d := time.Since(t1); d > 8*time.Millisecond {
-		tracef("SLOW blit %v %dx%d", d.Round(time.Microsecond), r.W, r.H)
+		tracef("SLOW blit %v %d块", d.Round(time.Microsecond), len(rects))
 	}
 	w.lastPaint = time.Now()
 	w.syncToolbar()
@@ -363,9 +369,11 @@ func (w *Window) paint(hdc uintptr) {
 	if w.back == nil {
 		return
 	}
-	r := w.app.Commit()
-	if !r.Empty() {
-		w.blit(hdc, r)
+	r := w.app.CommitRects()
+	if len(r) > 0 {
+		for _, rr := range r {
+			w.blit(hdc, rr)
+		}
 		w.syncToolbar()
 		return
 	}
@@ -470,8 +478,8 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	if traceOn {
 		switch message {
 		case wmPointerDown, wmPointerUpdate, wmPointerUp, wmTimer,
-			wmSetCursor, 0x0084 /*WM_NCHITTEST*/, 0x0281 /*WM_IME_SETCONTEXT*/,
-			0x0282 /*WM_IME_NOTIFY*/, 0x0008 /*WM_KILLFOCUS*/, 0x0007 /*WM_SETFOCUS*/:
+			wmSetCursor, 0x0084 /*WM_NCHITTEST*/, 0x0281, /*WM_IME_SETCONTEXT*/
+			0x0282 /*WM_IME_NOTIFY*/, 0x0008 /*WM_KILLFOCUS*/, 0x0007 /*WM_SETFOCUS*/ :
 		default:
 			tracef("wmsg 0x%04X", message)
 		}

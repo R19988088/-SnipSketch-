@@ -67,21 +67,21 @@ type Stroke struct {
 func NewStroke(mask *Mask, dst *Image, offsetX, offsetY int, kind BrushKind, c Color, width float64, ps PressureSettings, seed uint32) *Stroke {
 	p := Preset(kind)
 	return &Stroke{
-		Preset:    p,
-		Color:     c,
-		BaseWidth: maxF(1, width),
-		Mask:      mask,
-		Dst:       dst,
-		OffsetX:   offsetX,
-		OffsetY:   offsetY,
-		Seed:      seed,
-		stab:      NewStabilizer(ps),
+		Preset:     p,
+		Color:      c,
+		BaseWidth:  maxF(1, width),
+		Mask:       mask,
+		Dst:        dst,
+		OffsetX:    offsetX,
+		OffsetY:    offsetY,
+		Seed:       seed,
+		stab:       NewStabilizer(ps),
 		PressureOn: true,
 		Opacity:    1,
 	}
 }
 
-func (s *Stroke) pressureActive() bool { return s.stab.Settings().Enabled }// Begin 落笔，返回需要重绘的区域（标注层坐标）。
+func (s *Stroke) pressureActive() bool { return s.stab.Settings().Enabled } // Begin 落笔，返回需要重绘的区域（标注层坐标）。
 func (s *Stroke) Begin(p Pt, pressure float64, t int64) Rect {
 	sm := RawSample{P: p, Pressure: normalizePressure(pressure, s.pressureActive()), Time: t}
 	nodes := s.stab.Begin(sm)
@@ -96,19 +96,24 @@ func (s *Stroke) Begin(p Pt, pressure float64, t int64) Rect {
 	return dirty
 }
 
-// Move 追加采样。
+// Move 追加采样（兼容旧调用），返回本次脏区的包围盒。
 func (s *Stroke) Move(p Pt, pressure float64, t int64) Rect {
+	return unionRects(s.MoveRects(p, pressure, t))
+}
+
+// MoveRects 追加采样，按盖章分组返回多个小脏区。
+// 一次事件跨几百像素时，若只返回包围盒，4K 下会把整条斜线扫过的矩形都重绘。
+func (s *Stroke) MoveRects(p Pt, pressure float64, t int64) []Rect {
 	if !s.started {
-		return s.Begin(p, pressure, t)
+		return []Rect{s.Begin(p, pressure, t)}
 	}
 	sm := RawSample{P: p, Pressure: normalizePressure(pressure, s.pressureActive()), Time: t}
 	nodes := s.stab.Push(sm)
-	var dirty Rect
+	var rects []Rect
 	for _, n := range nodes {
-		r := s.stampNode(n.P, n.Pressure, 1.0)
-		dirty = unionRect(dirty, r)
+		rects = append(rects, s.stampNodeRects(n.P, n.Pressure, 1.0)...)
 	}
-	return dirty
+	return rects
 }
 
 // End 收笔，补齐尾段。
@@ -156,21 +161,19 @@ const (
 	hardMaxSteps  = 512
 )
 
-// stampNode 在一次采样点盖章，返回脏区。
+// stampNode 在一次采样点盖章，返回脏区包围盒（兼容旧调用）。
 func (s *Stroke) stampNode(p Pt, pressure float64, taper float64) Rect {
+	return unionRects(s.stampNodeRects(p, pressure, taper))
+}
+
+// stampNodeRects 盖章并按 4 个章一组返回小脏区，避免长距离事件的包围盒膨胀。
+func (s *Stroke) stampNodeRects(p Pt, pressure float64, taper float64) []Rect {
 	r := s.Preset.SizeForPressure(pressure, s.BaseWidth) / 2
 	if !isFinite(r) {
-		return Rect{}
+		return nil
 	}
-	// 压力 0（或小到亚像素）不盖任何章：这是"最小压力能到 0 像素"的关键，
-	// 否则每一笔的起手都会先落一个 0.7px 的黑点。
-	if r <= 0 {
-		return Rect{}
-	}
-	// 直径小于 0.5px 的章落在屏幕上不到一个像素，按"不出墨"处理：
-	// 这是最小压力能真正到 0px 的第二道闸（第一道是 SizeForPressure）。
-	if r < 0.25 {
-		return Rect{}
+	if r <= 0 || r < 0.25 {
+		return nil
 	}
 	if r > 80 {
 		r = 80
@@ -184,18 +187,39 @@ func (s *Stroke) stampNode(p Pt, pressure float64, taper float64) Rect {
 	}
 	flow := s.Preset.FlowForPressure(pressure) * s.Opacity
 
-	var dirty Rect
+	var out []Rect
+	var group Rect
+	groupN := 0
+	add := func(rr Rect) {
+		if rr.Empty() {
+			return
+		}
+		if group.Empty() {
+			group = rr
+		} else {
+			group = group.Union(rr)
+		}
+		groupN++
+		if groupN >= 4 {
+			out = append(out, group)
+			group, groupN = Rect{}, 0
+		}
+	}
 	if !s.stampSet {
 		s.lastStamp = p
 		s.lastRadius = r
 		s.stampSet = true
-		return s.stampAt(p.X, p.Y, r, flow)
+		rr := s.stampAt(p.X, p.Y, r, flow)
+		if !rr.Empty() {
+			out = append(out, rr)
+		}
+		return out
 	}
 
 	dist := p.Dist(s.lastStamp)
 	if !isFinite(dist) || dist <= 0.01 {
 		s.lastRadius = r
-		return Rect{}
+		return nil
 	}
 	// 步长按"本段最细半径"算，否则起笔阶段半径只有 1px，章间距却按末端的 1.7px 拉伸，会画成虚线
 	rEff := s.effectiveRadius(r)
@@ -223,7 +247,7 @@ func (s *Stroke) stampNode(p Pt, pressure float64, taper float64) Rect {
 	if steps < 1 {
 		// 距离太短，只更新目标半径，等下一次采样再盖章。
 		s.lastRadius = r
-		return Rect{}
+		return nil
 	}
 	travel0 := s.travel
 	for i := 1; i <= steps; i++ {
@@ -235,12 +259,15 @@ func (s *Stroke) stampNode(p Pt, pressure float64, taper float64) Rect {
 		if tp := travel0 + dist*t; tp < s.taperLen && s.Preset.Taper > 0 {
 			rr *= 0.45 + 0.55*(tp/s.taperLen)
 		}
-		dirty = unionRect(dirty, s.stampAt(px, py, rr, flow))
+		add(s.stampAt(px, py, rr, flow))
+	}
+	if !group.Empty() {
+		out = append(out, group)
 	}
 	s.travel = travel0 + dist
 	s.lastStamp = p
 	s.lastRadius = r
-	return dirty
+	return out
 }
 
 // effectiveRadius 返回考虑起笔收尖后的实际半径。
@@ -295,6 +322,29 @@ func (s *Stroke) stampDisc(cx, cy, r, flow float64) Rect {
 	}
 	if r <= 0 {
 		return Rect{}
+	}
+	// 直径 1px 时，像素中心采样会落在圆周外（r=0.5 时最近像素中心距离约 0.707），
+	// 整颗章会一个像素都不上。极细笔尖直接落一个最近像素；
+	// r>=0.75 仍走正常圆章，否则密集小章会因取整漏掉中间像素、画成虚线。
+	if r < 0.75 {
+		px := int(floor(cx + 0.5))
+		py := int(floor(cy + 0.5))
+		if px < 0 || py < 0 || px >= s.Mask.W || py >= s.Mask.H {
+			return Rect{}
+		}
+		cov := clampF(flow, 0.01, 1)
+		ci := py*s.Mask.W + px
+		old := s.Mask.Cov[ci]
+		nv := maxF(float64(old), cov*255)
+		nv8 := uint8(clampF(nv, 0, 255))
+		if nv8 <= old {
+			return Rect{}
+		}
+		s.Mask.Cov[ci] = nv8
+		if s.Dst != nil && s.Color.A > 0 {
+			s.Dst.BlendCoverage(px+s.OffsetX, py+s.OffsetY, s.Color, nv8-old)
+		}
+		return Rect{px, py, 1, 1}.Add(-2, -2, 4, 4)
 	}
 	// 直径小于 0.5px 的章落在屏幕上不到一个像素，按"不出墨"处理：
 	// 这是最小压力能真正到 0px 的第二道闸（第一道是 SizeForPressure）。
@@ -382,6 +432,18 @@ func (s *Stroke) Bounds() Rect {
 		return Rect{}
 	}
 	return Rect{minX, minY, maxX - minX + 1, maxY - minY + 1}
+}
+
+func unionRects(rs []Rect) Rect {
+	var u Rect
+	for _, r := range rs {
+		if u.Empty() {
+			u = r
+		} else if !r.Empty() {
+			u = u.Union(r)
+		}
+	}
+	return u
 }
 
 func unionRect(a, b Rect) Rect {

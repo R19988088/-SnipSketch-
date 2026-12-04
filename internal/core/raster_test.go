@@ -84,6 +84,23 @@ func TestPressureAffectsWidth(t *testing.T) {
 	}
 }
 
+func TestSizeForPressureMinIsOnePixel(t *testing.T) {
+	for _, kind := range []BrushKind{BrushInk, BrushPencil} {
+		p := Preset(kind)
+		for _, base := range []float64{10, 35.6, 60} {
+			for _, pressure := range []float64{0.0001, 0.02, 0.05, PressureFloor} {
+				w := p.SizeForPressure(pressure, base)
+				if w < 1-1e-9 || w > 1.000001 {
+					t.Fatalf("%s base=%.1f p=%.3f 最小压力笔径 %.4f，应为 1px", p.Name, base, pressure, w)
+				}
+			}
+			if p.SizeForPressure(1, base) < 1 {
+				t.Fatalf("%s 满压笔径小于 1px", p.Name)
+			}
+		}
+	}
+}
+
 func TestMosaicCopiesAverageColor(t *testing.T) {
 	src := NewImage(60, 60)
 	src.Fill(RGB(10, 10, 10))

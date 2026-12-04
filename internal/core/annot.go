@@ -72,7 +72,7 @@ func (t Tool) Name() string {
 	case ToolArrow:
 		return "箭头"
 	case ToolPen:
-		return "墨水笔"
+		return "画笔"
 	case ToolPencil:
 		return "铅笔"
 	case ToolAirbrush:
@@ -145,9 +145,10 @@ func (t Tool) Shortcut() byte {
 	return 0
 }
 
-// 工具条上的排列顺序，对齐 picSSS 的画布工具：画笔 / 橡皮 / 填充 / 液化 / 网点 + 截图需要的移动与马赛克。
+// 工具条上的排列顺序，严格对齐 picSSS 画布工具条：
+// 移动 / 橡皮 / 画笔 / 铅笔 / 网点 / 填充 / 液化。
 var ToolOrder = []Tool{
-	ToolSelect, ToolPen, ToolTone, ToolBucket, ToolLiquify, ToolEraser,
+	ToolSelect, ToolEraser, ToolPen, ToolPencil, ToolTone, ToolBucket, ToolLiquify,
 }
 
 // Item 是一条标注。

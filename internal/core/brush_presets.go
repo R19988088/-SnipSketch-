@@ -6,15 +6,15 @@ package core
 type BrushKind int
 
 const (
-	BrushBallpoint BrushKind = iota // 圆珠笔：细、实、几乎不吃压感
-	BrushPencil                     // 铅笔：带颗粒，压感同时影响粗细与浓度
-	BrushInk                        // 墨水笔：饱满圆头，压感线性
-	BrushBrush                      // 毛笔：压力范围大，起收笔收尖
-	BrushMarker                     // 马克笔：半透明叠加，恒定宽度
-	BrushAirbrush                   // 喷枪：无硬边，低流量，压感控流量
-	BrushWatercolor                 // 水彩：湿边，边缘颗粒
-	BrushFineliner                  // 针管笔：恒定宽度，硬边
-	BrushTone                       // 网点：点阵半调，按 45° 网屏排点
+	BrushBallpoint  BrushKind = iota // 圆珠笔：细、实、几乎不吃压感
+	BrushPencil                      // 铅笔：带颗粒，压感同时影响粗细与浓度
+	BrushInk                         // 墨水笔：饱满圆头，压感线性
+	BrushBrush                       // 毛笔：压力范围大，起收笔收尖
+	BrushMarker                      // 马克笔：半透明叠加，恒定宽度
+	BrushAirbrush                    // 喷枪：无硬边，低流量，压感控流量
+	BrushWatercolor                  // 水彩：湿边，边缘颗粒
+	BrushFineliner                   // 针管笔：恒定宽度，硬边
+	BrushTone                        // 网点：点阵半调，按 45° 网屏排点
 	BrushCount
 )
 
@@ -106,21 +106,29 @@ func Preset(k BrushKind) BrushPreset {
 }
 
 // SizeForPressure 返回压力下的实际直径。
+// 压感设备的最轻一档并不为 0（WinTab 实测常是 0.02~0.05），
+// 所以先把 0..PressureFloor 压成 0，再把剩余压力映射到 1px..标称直径。
+// 否则大笔径下最轻一档仍会算出 3~6px，用户看到的就是"最小压力不是 1px"。
+const PressureFloor = 0.06
+
 func (b BrushPreset) SizeForPressure(pressure, base float64) float64 {
 	pressure = clampF(pressure, 0, 1)
-	// 所有笔头、所有尺寸统一：压力 0 映射到 0px，不落任何墨点。
-	// 这一条必须在恒宽笔（MinSize>=1）分支之前，否则针管笔在 0 压力下仍返回满宽。
 	if pressure <= 0 {
 		return 0
 	}
 	if b.MinSize >= 1 {
 		return base * b.TipScale
 	}
-	size := b.MinSize + (1-b.MinSize)*pow(pressure, b.SizeGamma)
-	if b.Taper > 0 {
-		// 起收笔收尖只作用在两端，由 Stroke 额外处理，这里保持中性。
+	maxW := base * b.TipScale
+	if maxW < 1 {
+		maxW = 1
 	}
-	return maxF(0, base*size*b.TipScale)
+	t := (pressure - PressureFloor) / (1 - PressureFloor)
+	if t < 0 {
+		t = 0
+	}
+	t = pow(t, b.SizeGamma)
+	return 1 + (maxW-1)*t
 }
 
 // FlowForPressure 返回压力下的单次覆盖率（0..1）。

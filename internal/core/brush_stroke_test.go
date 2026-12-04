@@ -6,6 +6,30 @@ import (
 	"time"
 )
 
+// 真实笔最轻一档只有 0.02~0.05，不能被死区吞成不出墨；
+// 大笔径下它也必须落到 1px，而不是 6~10px。
+func TestTinyPressureStaysVisible(t *testing.T) {
+	for _, kind := range []BrushKind{BrushInk, BrushPencil} {
+		m := NewMask(80, 64)
+		dst := NewImage(80, 64)
+		s := NewStroke(m, dst, 0, 0, kind, RGBA(0, 0, 0, 255), 60, DefaultPressureSettings(), 11)
+		s.Begin(Pt{40, 32}, 0.02, 0)
+		if s.LastDiameter() > 1.001 {
+			t.Fatalf("%s 最轻压力笔径 %.3f，应为 1px", Preset(kind).Name, s.LastDiameter())
+		}
+		visible := false
+		for _, v := range m.Cov {
+			if v > 0 {
+				visible = true
+				break
+			}
+		}
+		if !visible {
+			t.Fatalf("%s 最轻压力完全不出墨", Preset(kind).Name)
+		}
+	}
+}
+
 // 大跳跃曾经让一次 Move 盖几千个章、几千万像素，消息队列直接卡死。
 // 这里用极端坐标守住"单事件像素预算"。
 func TestHugeJumpStaysCheap(t *testing.T) {
@@ -47,7 +71,11 @@ func TestNormalStrokeStaysContinuous(t *testing.T) {
 	// 起笔处有收尖（taper），从 20px 之后检查连续性
 	for x := 20; x < 198; x++ {
 		if m.At(x, 32) == 0 {
-			t.Fatalf("x=%d 处断线了", x)
+			vals := ""
+			for xx := maxInt(16, x-4); xx <= x+4 && xx < m.W; xx++ {
+				vals += itoa(xx) + ":" + itoa(int(m.At(xx, 32))) + " "
+			}
+			t.Fatalf("x=%d 处断线了 (%s)", x, vals)
 		}
 	}
 }

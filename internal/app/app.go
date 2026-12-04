@@ -45,13 +45,16 @@ type App struct {
 	Src   *core.Image // 选区原图（马赛克取样）
 	Items []core.Item
 	Redo  []core.Item
+	// layerEmpty 表示标注层还没有任何非透明像素；此时 paintRect 直接跳过合成，
+	// 省掉 4K 全屏 800 万像素的逐像素 alpha 扫描。
+	layerEmpty bool
 
 	NumberN int
 
-	Tool     core.Tool
-	Color    core.Color
-	Width    float64
-	Opacity  float64
+	Tool    core.Tool
+	Color   core.Color
+	Width   float64
+	Opacity float64
 	// ToolbarOnSeparateWindow 为 true 时工具条由独立窗口显示，
 	// 主覆盖层不再合成它；这样投影交给系统 DWM 画。
 	ToolbarOnSeparateWindow bool
@@ -73,15 +76,15 @@ type App struct {
 	MosaicBlock float64
 	// TonePattern 是网屏图样（1..6），与 core.TonePresets 对应。
 	TonePattern int
-	Pressure bool
-	PS       core.PressureSettings
+	Pressure    bool
+	PS          core.PressureSettings
 	// PenSource 是当前压感链路，显示在 HUD 和笔尖旁，方便确认走的 WinTab 还是 Windows Ink。
 	PenSource string
 
-	stroke     *core.Stroke
-	mask       *core.Mask
-	curItem    *core.Item
-	widthDrag  bool
+	stroke      *core.Stroke
+	mask        *core.Mask
+	curItem     *core.Item
+	widthDrag   bool
 	opacityDrag bool
 	popupDrag   int // 0 无；ui.PopupWidth/Opacity/Params 表示正在操作哪个弹出面板
 	popupRow    int // 正在拖的行号（多行滑块面板）
@@ -97,16 +100,23 @@ type App struct {
 	// popupBox 记录上次画出的滑块面板区域，收起/移动时用来涂回背景。
 	popupBox core.Rect
 
+	// labelImg/hudImg 缓存文字位图：选区拖动一次会刷十几条边缘，
+	// 每条都重新排版整段文字是 4K 下选区卡顿的主要来源之一。
+	labelKey string
+	labelImg *core.Image
+	hudKey   string
+	hudImg   *core.Image
+
 	TextR  core.TextRenderer
 	TextIn TextInput
 
-	Hover       ui.Hit
-	Toolbar     ui.Toolbar
-	ShowToolbar bool
-	Cursor      core.Pt
-	PenActive   bool
+	Hover        ui.Hit
+	Toolbar      ui.Toolbar
+	ShowToolbar  bool
+	Cursor       core.Pt
+	PenActive    bool
 	LastPressure float64
-	Message     string
+	Message      string
 
 	OnDone   func(img *image.RGBA)
 	OnCancel func()
@@ -124,18 +134,20 @@ type App struct {
 	progY   int
 	// ProgVersion 每次工具条位图重建时递增，独立窗口据此判断是否需要重新上传。
 	ProgVersion int
-	tbDirty bool
+	tbDirty     bool
 	// PopupImg 是弹出面板的内容图（透明底），ppVer 是它的版本号。
 	PopupImg *core.Image
 	ppVer    int
 	ppDirty  bool
-	dirty   core.Rect
+	// dirtyRects 是本次待重绘的多个独立矩形。不能合并成一个包围盒：
+	// 光标在左上、工具条在下方时，包围盒会变成整屏，4K 下每笔都会卡一下。
+	dirtyRects []core.Rect
 
-	preDrag  *core.Image // 拖动标注前标注层的副本
-	dragBox  core.Rect
-	magBox   core.Rect
+	preDrag   *core.Image // 拖动标注前标注层的副本
+	dragBox   core.Rect
+	magBox    core.Rect
 	cursorBox core.Rect
-	hudBox   core.Rect
+	hudBox    core.Rect
 }
 
 // TraceEnter / TraceLog 由 Windows 后端注入（--trace 时打开），未注入时为零开销。
@@ -159,32 +171,32 @@ func logPhase(format string, args ...any) {
 
 func New(screen *core.Image, originX, originY int, dpi float64) *App {
 	a := &App{
-		Screen:      screen,
-		OriginX:     originX,
-		OriginY:     originY,
-		DPI:         dpi,
-		Mode:        ModeSelect,
-		Tool:        core.ToolPen,
-		Color:       core.Palette[0],
-		Width:       defaultWidth(),
-		Opacity:     defaultOpacity(),
-		ToneScale:   defaultToneScale(),
-		ToneDiameter: defaultToneDiameter(),
-		LiqHardness: 0, // picSSS 的液化硬度固定 0
-		LiqStrength: defaultLiqStrength(),
+		Screen:          screen,
+		OriginX:         originX,
+		OriginY:         originY,
+		DPI:             dpi,
+		Mode:            ModeSelect,
+		Tool:            core.ToolPen,
+		Color:           core.Palette[0],
+		Width:           defaultWidth(),
+		Opacity:         defaultOpacity(),
+		ToneScale:       defaultToneScale(),
+		ToneDiameter:    defaultToneDiameter(),
+		LiqHardness:     0, // picSSS 的液化硬度固定 0
+		LiqStrength:     defaultLiqStrength(),
 		LiquifyDiameter: defaultLiquifyDiameter(),
 		LiquifyMode:     defaultLiquifyMode(),
-		ToneDensity: defaultToneDensity(),
-		ToneAngle:   defaultToneAngle(),
+		ToneDensity:     defaultToneDensity(),
+		ToneAngle:       defaultToneAngle(),
 		BucketTolerance: defaultBucketTolerance(),
 		MosaicBlock:     defaultMosaicBlock(),
 		TonePattern:     defaultTonePattern(),
-		Pressure:    true,
-		PS:          core.DefaultPressureSettings(),
-		NumberN:     1,
-		Toolbar:     ui.Toolbar{Theme: ui.PicSSSTheme()},
-		ShowToolbar: false,
-		PenSource:   "Ink",
+		Pressure:        true,
+		PS:              core.DefaultPressureSettings(),
+		NumberN:         1,
+		Toolbar:         ui.Toolbar{Theme: ui.PicSSSTheme()},
+		ShowToolbar:     false,
+		PenSource:       "Ink",
 	}
 	return a
 }
@@ -205,31 +217,31 @@ func (a *App) View() ui.ViewState {
 		brush = core.Preset(a.Tool.BrushKind()).Name
 	}
 	return ui.ViewState{
-		Tool:         a.Tool,
-		Color:        a.Color,
-		Width:        a.Width,
-		Opacity:      a.Opacity,
-		ScreenW:       float64(a.Screen.W),
-		ScreenH:       float64(a.Screen.H),
-		LiqStrength:   a.LiqStrength,
-		LiqHardness:   a.LiqHardness,
-		ToneScale:     a.ToneScale,
-		ToneDiameter:  a.ToneDiameter,
+		Tool:            a.Tool,
+		Color:           a.Color,
+		Width:           a.Width,
+		Opacity:         a.Opacity,
+		ScreenW:         float64(a.Screen.W),
+		ScreenH:         float64(a.Screen.H),
+		LiqStrength:     a.LiqStrength,
+		LiqHardness:     a.LiqHardness,
+		ToneScale:       a.ToneScale,
+		ToneDiameter:    a.ToneDiameter,
 		LiquifyDiameter: a.LiquifyDiameter,
 		LiquifyMode:     a.LiquifyMode,
-		ToneDensity:   a.ToneDensity,
-		ToneAngle:     a.ToneAngle,
+		ToneDensity:     a.ToneDensity,
+		ToneAngle:       a.ToneAngle,
 		BucketTolerance: a.BucketTolerance,
 		MosaicBlock:     a.MosaicBlock,
 		TonePattern:     a.TonePattern,
-		Pressure:      a.Pressure,
-		CanUndo:      len(a.Items) > 0,
-		CanRedo:      len(a.Redo) > 0,
-		IsPen:        a.PenActive,
-		LastPressure: a.LastPressure,
-		PenSource:    a.PenSource,
-		BrushName:    brush,
-		DPI:          a.Scale(),
+		Pressure:        a.Pressure,
+		CanUndo:         len(a.Items) > 0,
+		CanRedo:         len(a.Redo) > 0,
+		IsPen:           a.PenActive,
+		LastPressure:    a.LastPressure,
+		PenSource:       a.PenSource,
+		BrushName:       brush,
+		DPI:             a.Scale(),
 	}
 }
 
@@ -374,11 +386,10 @@ func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
 	}
 
 	if a.Dragging {
-		old := normalizeRect(a.DragFrom, a.DragTo).Expand(int(80 * a.Scale()))
+		old := normalizeRect(a.DragFrom, a.DragTo)
 		a.DragTo = p
-		nb := normalizeRect(a.DragFrom, a.DragTo).Expand(int(80 * a.Scale()))
-		a.Invalidate(old)
-		a.Invalidate(nb)
+		nb := normalizeRect(a.DragFrom, a.DragTo)
+		a.invalidateSelectionDrag(old, nb)
 		return
 	}
 	if a.popupDrag != 0 {
@@ -412,19 +423,22 @@ func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
 		if nh.Kind != a.Hover.Kind || nh.Tool != a.Hover.Tool || nh.Color != a.Hover.Color {
 			a.Hover = nh
 			a.tbDirty = true
-	a.ppDirty = true
+			a.ppDirty = true
 			a.Invalidate(a.progRect())
 		}
 	}
 	if a.stroke != nil {
 		loc := a.toLocal(p)
 		d := enterPhase("stroke.Move")
-		if dirty := a.stroke.Move(loc, pressure, nowMillis()); !dirty.Empty() {
-			a.Invalidate(dirty.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		rects := a.stroke.MoveRects(loc, pressure, nowMillis())
+		for _, dirty := range rects {
+			if !dirty.Empty() {
+				a.InvalidateRaw(dirty.Add(a.Sel.X, a.Sel.Y, 0, 0))
+			}
 		}
 		d()
 		if a.stroke.LastSteps > 120 {
-			logPhase("steps=%d dirty=%v", a.stroke.LastSteps, a.dirty)
+			logPhase("steps=%d dirtyRects=%v", a.stroke.LastSteps, a.dirtyRects)
 		}
 		a.appendStrokePoint(loc, a.stroke.LastDiameter())
 		return
@@ -560,6 +574,7 @@ func (a *App) resetLayer() {
 	a.Items = nil
 	a.Redo = nil
 	a.NumberN = 1
+	a.layerEmpty = true
 }
 
 func (a *App) rebuild() {
@@ -567,6 +582,7 @@ func (a *App) rebuild() {
 		a.Layer = core.NewImage(a.Sel.W, a.Sel.H)
 	}
 	a.Layer.Clear()
+	a.layerEmpty = len(a.Items) == 0
 	if a.Src == nil || a.Src.W != a.Sel.W || a.Src.H != a.Sel.H {
 		a.Src = a.Screen.SubImage(a.Sel)
 	}
@@ -580,6 +596,9 @@ func (a *App) rebuild() {
 func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 	done := enterPhase("beginAnnotation")
 	defer done()
+	if a.Tool != core.ToolSelect {
+		a.layerEmpty = false
+	}
 	loc := a.toLocal(p)
 	switch a.Tool {
 	case core.ToolSelect:
@@ -626,13 +645,13 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		}
 	case core.ToolPen, core.ToolPencil, core.ToolAirbrush, core.ToolMarker, core.ToolWatercolor, core.ToolFineliner:
 		item := &core.Item{
-			Tool:  a.Tool,
-			Start: loc,
-			End:   loc,
-			Color: a.Color,
-			Width: a.Width,
-			Brush: a.Tool.BrushKind(),
-			Seed:  rand.Uint32(),
+			Tool:    a.Tool,
+			Start:   loc,
+			End:     loc,
+			Color:   a.Color,
+			Width:   a.Width,
+			Brush:   a.Tool.BrushKind(),
+			Seed:    rand.Uint32(),
 			Opacity: a.Opacity,
 		}
 		a.curItem = item
@@ -671,13 +690,13 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		a.curItem = nil
 	case core.ToolLiquify:
 		a.curItem = &core.Item{
-			Tool:    core.ToolLiquify,
-			Start:   loc,
-			End:     loc,
-			Color:   a.Color,
-			Width:   a.LiquifyDiameter,
-			Opacity: a.Opacity,
-			Points:  []core.Pt{loc},
+			Tool:        core.ToolLiquify,
+			Start:       loc,
+			End:         loc,
+			Color:       a.Color,
+			Width:       a.LiquifyDiameter,
+			Opacity:     a.Opacity,
+			Points:      []core.Pt{loc},
 			LiqHardness: 0,
 			LiqStrength: a.LiqStrength,
 			LiqSet:      true,
@@ -688,13 +707,13 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		a.liquifyField = core.NewLiquifyField(a.Layer.W, a.Layer.H)
 	case core.ToolTone:
 		a.curItem = &core.Item{
-			Tool:    core.ToolTone,
-			Start:   loc,
-			End:     loc,
-			Color:   a.Color,
-			Width:   a.ToneDiameter,
-			Opacity: a.Opacity,
-			Points:    []core.Pt{loc},
+			Tool:        core.ToolTone,
+			Start:       loc,
+			End:         loc,
+			Color:       a.Color,
+			Width:       a.ToneDiameter,
+			Opacity:     a.Opacity,
+			Points:      []core.Pt{loc},
 			Widths:      []float64{a.ToneDiameter},
 			ToneScale:   a.ToneScale,
 			ToneDensity: a.ToneDensity,
@@ -843,7 +862,8 @@ func (a *App) updateTone(p core.Pt) {
 	}
 }
 
-func unionBox(a, b core.Rect) core.Rect {	if a.Empty() {
+func unionBox(a, b core.Rect) core.Rect {
+	if a.Empty() {
 		return b
 	}
 	if b.Empty() {
@@ -934,6 +954,7 @@ func (a *App) ClearAnnotation() {
 	if a.Layer != nil {
 		a.Layer = core.NewImage(a.Layer.W, a.Layer.H)
 	}
+	a.layerEmpty = true
 	a.Invalidate(a.Sel)
 	a.toolbarChanged()
 }
@@ -1024,7 +1045,7 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 		a.applyPopupValue()
 		return
 	case ui.HitPalette:
-		a.SetMessage("色板：点击第二行圆点切换颜色")
+		a.SetMessage("色板：点击圆点切换颜色")
 	}
 	a.toolbarChanged()
 }
@@ -1237,8 +1258,8 @@ func (a *App) Export() *image.RGBA {
 				sa := float64(uint8(sp >> 24))
 				if sa > 0 {
 					af := sa / 255
-					sr := float64(uint8(sp>>16))
-					sg := float64(uint8(sp>>8))
+					sr := float64(uint8(sp >> 16))
+					sg := float64(uint8(sp >> 8))
 					sb := float64(uint8(sp))
 					dr := float64(uint8(p >> 16))
 					dg := float64(uint8(p >> 8))
@@ -1250,7 +1271,7 @@ func (a *App) Export() *image.RGBA {
 				}
 			}
 			i := y*out.Stride + x*4
-			out.Pix[i] = uint8((p >> 16) & 0xFF) // R
+			out.Pix[i] = uint8((p >> 16) & 0xFF)  // R
 			out.Pix[i+1] = uint8((p >> 8) & 0xFF) // G
 			out.Pix[i+2] = uint8(p & 0xFF)        // B
 			out.Pix[i+3] = 0xFF
@@ -1290,7 +1311,7 @@ func (a *App) Prepare(out *core.Image) {
 	a.ensureBase()
 	a.tbDirty = true
 	a.ppDirty = true
-	a.dirty = out.Bounds()
+	a.dirtyRects = []core.Rect{out.Bounds()}
 }
 
 func (a *App) ensureBase() {
@@ -1300,11 +1321,12 @@ func (a *App) ensureBase() {
 	a.Base = core.NewImage(a.Screen.W, a.Screen.H)
 	a.Base.DimFrom(a.Screen, DimKeepPercent) // 只压暗一点点，不是把桌面抹黑
 	if a.Out != nil {
-		a.dirty = a.Out.Bounds()
+		a.dirtyRects = []core.Rect{a.Out.Bounds()}
 	}
 }
 
 // Invalidate 标记一块需要重绘的区域（屏幕坐标）。
+// 与已有脏区重叠时合并，远离的脏区保留为独立矩形，避免包围盒膨胀成整屏。
 func (a *App) Invalidate(r core.Rect) {
 	if a.Out == nil || r.Empty() {
 		return
@@ -1313,27 +1335,118 @@ func (a *App) Invalidate(r core.Rect) {
 	if r.Empty() {
 		return
 	}
-	if a.dirty.Empty() {
-		a.dirty = r
-	} else {
-		a.dirty = a.dirty.Union(r)
+	for i := 0; i < len(a.dirtyRects); i++ {
+		if !a.dirtyRects[i].Intersect(r).Empty() {
+			r = a.dirtyRects[i].Union(r)
+			a.dirtyRects = append(a.dirtyRects[:i], a.dirtyRects[i+1:]...)
+			i = -1
+		}
 	}
+	// 极多小矩形时退回一个大矩形，控制 CPU 合成次数。
+	if len(a.dirtyRects) >= 24 {
+		u := r
+		for _, d := range a.dirtyRects {
+			u = u.Union(d)
+		}
+		a.dirtyRects = []core.Rect{u}
+		return
+	}
+	a.dirtyRects = append(a.dirtyRects, r)
 }
 
 func (a *App) InvalidateAll() {
 	if a.Out != nil {
-		a.Invalidate(a.Out.Bounds())
+		a.dirtyRects = []core.Rect{a.Out.Bounds()}
 	}
 }
 
-// invalidateCursor 只失效光标、工具条与选区，避免落笔/抬笔时整屏重绘。
-// 4K 屏上一次全屏 composeLayer 实测要 0.3–1 秒，这是"画几笔就卡住"的主要来源。
+// InvalidateRaw 直接追加小脏区，不做重叠合并。
+// 笔迹沿长斜线盖章时，相邻分组会轻微重叠，若合并会连锁膨胀成整条线的包围盒。
+func (a *App) InvalidateRaw(r core.Rect) {
+	if a.Out == nil || r.Empty() {
+		return
+	}
+	r = r.Intersect(a.Out.Bounds())
+	if r.Empty() {
+		return
+	}
+	if len(a.dirtyRects) >= 128 {
+		u := r
+		for _, d := range a.dirtyRects {
+			u = u.Union(d)
+		}
+		a.dirtyRects = []core.Rect{u}
+		return
+	}
+	a.dirtyRects = append(a.dirtyRects, r)
+}
+
+// invalidateSelectionDrag 只刷新选框边缘、尺寸标签以及缩小时被盖回的区域，
+// 不再每个鼠标移动都重绘整个选区（4K 全屏时那是每帧 700 万像素）。
+func (a *App) invalidateSelectionDrag(old, nw core.Rect) {
+	s := a.Scale()
+	th := int(58 * s) // 上方尺寸标签的高度
+	edge := int(6 * s)
+	a.invalidateSelectionEdges(old, th, edge, s)
+	a.invalidateSelectionEdges(nw, th, edge, s)
+	for _, r := range subtractRect(old, nw) {
+		a.InvalidateRaw(r)
+	}
+}
+
+func (a *App) invalidateSelectionEdges(r core.Rect, th, edge int, s float64) {
+	if r.Empty() {
+		return
+	}
+	// 这些是互不重叠的细条，不能走 Invalidate 的合并逻辑：
+	// 一旦相邻边缘被合并，就会又变回整个选区的大矩形，4K 下每帧几十毫秒。
+	// 顶边和尺寸标签是同一块：标签可能比窄选区更宽，所以一次取两者最大宽度，
+	// 不再分别失效两次。
+	topW := maxInt(r.W+edge*2, int(220*s))
+	a.InvalidateRaw(core.Rect{X: r.X - edge, Y: r.Y - th, W: topW, H: th + edge})
+	a.InvalidateRaw(core.Rect{X: r.X - edge, Y: r.Bottom() - edge, W: r.W + edge*2, H: edge + 6})
+	innerH := maxInt(0, r.H-edge*2)
+	a.InvalidateRaw(core.Rect{X: r.X - edge, Y: r.Y + edge, W: edge * 2, H: innerH})
+	a.InvalidateRaw(core.Rect{X: r.Right() - edge, Y: r.Y + edge, W: edge * 2, H: innerH})
+}
+
+// subtractRect 返回 a 中不被 b 覆盖的部分，最多四块。
+func subtractRect(a, b core.Rect) []core.Rect {
+	if a.Empty() {
+		return nil
+	}
+	if b.Empty() || a.Intersect(b).Empty() {
+		return []core.Rect{a}
+	}
+	var out []core.Rect
+	if b.Y > a.Y {
+		out = append(out, core.Rect{X: a.X, Y: a.Y, W: a.W, H: b.Y - a.Y})
+	}
+	if b.Bottom() < a.Bottom() {
+		out = append(out, core.Rect{X: a.X, Y: b.Bottom(), W: a.W, H: a.Bottom() - b.Bottom()})
+	}
+	y0, y1 := maxInt(a.Y, b.Y), mini(a.Bottom(), b.Bottom())
+	if b.X > a.X {
+		out = append(out, core.Rect{X: a.X, Y: y0, W: b.X - a.X, H: y1 - y0})
+	}
+	if b.Right() < a.Right() {
+		out = append(out, core.Rect{X: b.Right(), Y: y0, W: a.Right() - b.Right(), H: y1 - y0})
+	}
+	return out
+}
+
+// invalidateCursor 只失效光标与工具条，不再把整个选区标记成脏区。
+// 选区边框不随鼠标移动变化；旧实现每次落笔/抬笔都重合成整个选区，
+// 4K 全屏选区时就是每笔卡一下的根因。
 func (a *App) invalidateCursor() {
 	a.Invalidate(a.cursorBox)
 	a.Invalidate(a.progRect())
-	if !a.Sel.Empty() {
-		a.Invalidate(a.Sel)
-	}
+}
+
+// InvalidateChrome 只失效光标和工具条区域，用于换工具/改笔宽这类
+// 不影响画布内容的操作；旧实现每次按键都 InvalidateAll，4K 下要白扫 800 万像素。
+func (a *App) InvalidateChrome() {
+	a.invalidateCursor()
 }
 
 // SetMessage 更新顶部提示并按需重绘它所在的一小块。
@@ -1413,10 +1526,25 @@ func (a *App) ToolbarBox() (box, panel, popup core.Rect) {
 	return
 }
 
-// Commit 只重绘脏区，返回本次真正更新过的矩形，供窗口做局部 BitBlt。
+// Commit 兼容旧调用：返回本次更新区域的包围盒。
 func (a *App) Commit() core.Rect {
+	rects := a.CommitRects()
+	var u core.Rect
+	for _, r := range rects {
+		if u.Empty() {
+			u = r
+		} else {
+			u = u.Union(r)
+		}
+	}
+	return u
+}
+
+// CommitRects 只重绘脏区，返回本次真正更新过的多个矩形，供窗口逐块 BitBlt。
+// 关键：保留独立矩形而不是合并包围盒，避免光标与工具条之间的大片空白被重绘。
+func (a *App) CommitRects() []core.Rect {
 	if a.Out == nil {
-		return core.Rect{}
+		return nil
 	}
 	done := enterPhase("Commit")
 	defer done()
@@ -1429,14 +1557,50 @@ func (a *App) Commit() core.Rect {
 	if a.ppDirty {
 		a.buildPopup()
 	}
-	r := a.dirty
-	a.dirty = core.Rect{}
-	if r.Empty() {
-		return r
+	rects := a.dirtyRects
+	a.dirtyRects = nil
+	if len(rects) == 0 {
+		return nil
 	}
-	r = r.Intersect(a.Out.Bounds())
+	bounds := a.Out.Bounds()
+	var out []core.Rect
+	for _, r := range rects {
+		r = r.Intersect(bounds)
+		if r.Empty() {
+			continue
+		}
+		a.paintRect(r)
+		out = appendRectUnique(out, r)
+	}
+	// 新建的光标/放大镜可能在旧脏区之外，单独补一小块，保证首帧就出现在屏幕上。
+	for _, extra := range []core.Rect{a.cursorBox, a.magBox, a.hudBox} {
+		extra = extra.Intersect(bounds)
+		if extra.Empty() {
+			continue
+		}
+		a.paintRect(extra)
+		out = appendRectUnique(out, extra)
+	}
+	a.Out.Clip = core.Rect{}
+	return out
+}
+
+func appendRectUnique(list []core.Rect, r core.Rect) []core.Rect {
 	if r.Empty() {
-		return r
+		return list
+	}
+	for _, old := range list {
+		if old == r {
+			return list
+		}
+	}
+	return append(list, r)
+}
+
+// paintRect 绘制一个脏矩形内的底图、选区、标注层与叠加层。
+func (a *App) paintRect(r core.Rect) {
+	if r.Empty() {
+		return
 	}
 	a.Out.Clip = r
 	a.Out.CopyFrom(a.Base, r, r.X, r.Y)
@@ -1449,7 +1613,7 @@ func (a *App) Commit() core.Rect {
 	if !sr.Empty() {
 		if s := r.Intersect(sr); !s.Empty() {
 			a.Out.CopyFrom(a.Screen, s, s.X, s.Y)
-			if a.Mode == ModeEdit && a.Layer != nil {
+			if a.Mode == ModeEdit && a.Layer != nil && !a.layerEmpty {
 				d := enterPhase("composeLayer")
 				a.composeLayer(s, sr)
 				d()
@@ -1470,14 +1634,7 @@ func (a *App) Commit() core.Rect {
 		a.drawHUD(r)
 		a.drawMoveGuide(r)
 		a.drawCursor(r)
-		// 笔尖预览是直接画在输出缓冲上的，必须并进本次要 blit 的区域，
-		// 否则它留在缓冲里，会在下一次局部刷新时被带到屏幕上，看起来像笔迹残留。
-		if !a.cursorBox.Empty() {
-			r = r.Union(a.cursorBox)
-		}
 	}
-	a.Out.Clip = core.Rect{}
-	return r
 }
 
 // composeLayer 把标注层与选区原图做一次整数 alpha 合成，只处理脏区内的像素。
@@ -1555,13 +1712,17 @@ func (a *App) Render(dst *core.Image) {
 	a.ensureBase()
 	a.tbDirty = true
 	a.ppDirty = true
-	a.dirty = dst.Bounds()
+	a.dirtyRects = []core.Rect{dst.Bounds()}
 	a.Commit()
 	a.Out = old
 }
 
 func (a *App) drawFrame(r core.Rect, sel core.Rect) {
 	if sel.Empty() {
+		return
+	}
+	hit := core.Rect{X: sel.X - 3, Y: sel.Y - 3, W: sel.W + 6, H: sel.H + 6}
+	if r.Intersect(hit).Empty() {
 		return
 	}
 	s := a.Scale()
@@ -1584,8 +1745,15 @@ func (a *App) drawSizeLabel(r core.Rect, sel core.Rect) {
 	}
 	s := a.Scale()
 	label := itoa(sel.W) + " × " + itoa(sel.H)
-	img := a.TextR.Render(label, 12*s, true, core.RGB(255, 255, 255))
-	if !img.Valid() {
+	key := label + "|" + itoa(int(12*s))
+	var img *core.Image
+	if a.labelKey == key && a.labelImg != nil {
+		img = a.labelImg
+	} else {
+		img = a.TextR.Render(label, 12*s, true, core.RGB(255, 255, 255))
+		a.labelKey, a.labelImg = key, img
+	}
+	if img == nil || !img.Valid() {
 		return
 	}
 	pad := int(5 * s)
@@ -1593,6 +1761,10 @@ func (a *App) drawSizeLabel(r core.Rect, sel core.Rect) {
 	y := sel.Y - img.H - pad*3
 	if y < 4 {
 		y = sel.Y + pad
+	}
+	box := core.Rect{X: x, Y: y, W: img.W + pad*2, H: img.H + pad*2}
+	if r.Intersect(box).Empty() {
+		return
 	}
 	a.Out.FillRoundRectF(core.FRect{float64(x), float64(y), float64(img.W + pad*2), float64(img.H + pad*2)}, 5*s,
 		core.RGBA(20, 22, 26, 220))
@@ -1611,14 +1783,24 @@ func (a *App) drawHUD(r core.Rect) {
 		return
 	}
 	s := a.Scale()
-	img := a.TextR.Render(msg, 13*s, false, core.RGB(230, 234, 240))
-	if !img.Valid() {
+	key := msg + "|" + itoa(int(13*s))
+	var img *core.Image
+	if a.hudKey == key && a.hudImg != nil {
+		img = a.hudImg
+	} else {
+		img = a.TextR.Render(msg, 13*s, false, core.RGB(230, 234, 240))
+		a.hudKey, a.hudImg = key, img
+	}
+	if img == nil || !img.Valid() {
 		return
 	}
 	x := (a.Out.W - img.W) / 2
 	y := int(48 * s)
 	pad := int(12 * s)
 	a.hudBox = core.Rect{X: x - pad, Y: y - pad, W: img.W + pad*2, H: img.H + pad*2}
+	if r.Intersect(a.hudBox).Empty() {
+		return
+	}
 	a.Out.FillRoundRectF(core.FRect{float64(x - pad), float64(y - pad), float64(img.W + pad*2), float64(img.H + pad*2)}, 10*s,
 		core.RGBA(18, 20, 24, 210))
 	a.Out.Draw(img, x, y)

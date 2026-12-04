@@ -15,7 +15,8 @@ import (
 const helpText = `速写截图 SketchShot — 带压感的截图标注工具
 
 用法:
-  sketchshot            启动全屏截图
+  sketchshot            常驻托盘，单击图标直接截图，右键菜单“截图 / 退出”
+  sketchshot --screenshot 直接进入截图（不常驻托盘）
   sketchshot --smoke    冒烟测试（窗口显示 0.9 秒后自动退出）
   sketchshot --selftest 渲染自检（不弹窗，生成两张 PNG）
   sketchshot --probe    压感诊断（WinTab 上下文 / 设备名 / 启动耗时，写入 docs\probe.txt）
@@ -38,8 +39,12 @@ func main() {
 	// 窗口必须和创建它的线程绑定：Go 的 goroutine 可能被调度到别的 OS 线程，
 	// 那样 GetMessage 会去等一个不属于该窗口的空消息队列，窗口就永久无响应。
 	runtime.LockOSThread()
+	directScreenshot := false
 	for _, a := range os.Args[1:] {
 		switch a {
+		case "--screenshot":
+			directScreenshot = true
+			continue
 		case "--trace":
 			// 打开运行日志（docs/runtime.log），然后继续正常启动
 			os.Setenv("SKETCHSHOT_TRACE", "1")
@@ -94,6 +99,13 @@ func main() {
 			fmt.Println("冒烟测试通过：窗口创建、抓屏、消息循环、渲染均正常")
 			return
 		}
+	}
+	if !directScreenshot {
+		if err := winui.RunTray(); err != nil {
+			fmt.Fprintln(os.Stderr, "托盘启动失败:", err)
+			os.Exit(1)
+		}
+		return
 	}
 	w, err := winui.NewWindow()
 	if err != nil {

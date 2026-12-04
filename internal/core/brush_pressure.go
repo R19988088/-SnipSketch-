@@ -222,6 +222,12 @@ func (s *Stabilizer) filtered(sm RawSample) curveNode {
 	}
 	curved := pressureCurve(mapped, cfg.Elasticity)
 	pressure := s.p.Apply(curved, cfg.PressureWindow)
+	// 任何非零原始压力都不能被死区/平滑吞成 0：
+	// 抬笔是 raw16==0，而轻落笔 raw16>0。保留 1/65535 让笔头走 1px 下限，
+	// 否则用户最轻一档会“不出墨”，看起来像最小压力不是 1px。
+	if pressure <= 0 && raw16 > 0 {
+		pressure = 1
+	}
 	x := s.x.Apply(iround(sm.P.X*256), cfg.CoordinateWindow)
 	y := s.y.Apply(iround(sm.P.Y*256), cfg.CoordinateWindow)
 	ns := sm
