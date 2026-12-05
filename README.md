@@ -2,6 +2,8 @@
 
 带压感的截图标注工具，Go 编写，Windows 后端已可用，核心层为跨平台设计。
 
+**当前版本：0.7（基本可用）**
+
 ## 功能
 
 - **压感**：WinTab + Windows Ink 双模式。WinTab（`wintab32.dll`）只补压力和笔尖状态，坐标仍来自 Windows Ink 或鼠标；驱动关掉 Windows Ink 时也能拿到真实笔压。两条链路都不可用时退化为恒定宽度。

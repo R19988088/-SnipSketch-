@@ -98,7 +98,7 @@ func SelfTest(outDir string) error {
 
 	// 5. 文字
 	textItem := core.Item{Tool: core.ToolText, Start: core.Pt{X: 80, Y: 400}, End: core.Pt{X: 80, Y: 400},
-		Color: core.Palette[0], Text: "压感标注 · SketchShot 0.1", FontSize: 26, Width: 6}
+		Color: core.Palette[0], Text: "压感标注 · SketchShot " + app.Version, FontSize: 26, Width: 6}
 	core.RenderItem(&textItem, a.Layer, a.Src, txt)
 
 	a.NumberN = 4

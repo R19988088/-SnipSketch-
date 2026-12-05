@@ -12,7 +12,7 @@ import (
 	"sketchshot/internal/winui"
 )
 
-const helpText = `速写截图 SketchShot — 带压感的截图标注工具
+const helpText = `速写截图 SketchShot 0.7 — 带压感的截图标注工具
 
 用法:
   sketchshot            常驻托盘，单击图标直接截图，右键菜单“截图 / 打开作品目录 / 设置 / 退出”
