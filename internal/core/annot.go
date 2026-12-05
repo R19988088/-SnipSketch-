@@ -232,6 +232,40 @@ func (it *Item) Translate(dx, dy float64) {
 	it.Box = it.Box.Add(int(math.Round(dx)), int(math.Round(dy)), 0, 0)
 }
 
+// ToneBounds 按几何算一条网点 Item 的包围盒（点 + 最大笔径），
+// 不依赖缓存的 Box：网点被液化映射过之后 Box 会过期，靠它重算。
+func ToneBounds(it *Item) Rect {
+	if len(it.Points) == 0 {
+		return Rect{}
+	}
+	maxW := it.Width
+	for _, w := range it.Widths {
+		if w > maxW {
+			maxW = w
+		}
+	}
+	if maxW < 1 {
+		maxW = 1
+	}
+	return BoundsOf(it.Points, maxW/2+3).ToRect()
+}
+
+// ItemToneProfile 取一条网点 Item 自己的网屏参数（密度/角度/大小/图样）。
+func ItemToneProfile(it *Item) ToneProfile {
+	prof := DefaultToneProfile()
+	if it.ToneSet {
+		prof.Scale = it.ToneScale
+		prof.Density = it.ToneDensity
+		prof.Angle = it.ToneAngle
+		if it.TonePattern > 0 {
+			prof.Pattern = it.TonePattern
+		}
+	} else if it.ToneScale > 0 {
+		prof.Scale = it.ToneScale
+	}
+	return prof
+}
+
 // TextRenderer 由平台层提供（Windows 用 GDI 渲染，保证中文与系统字体一致）。
 type TextRenderer interface {
 	Measure(text string, size float64, bold bool) (w, h int)
@@ -261,17 +295,7 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
 		RenderStrokeItem(layer, it)
 	case ToolTone:
-		prof := DefaultToneProfile()
-		if it.ToneSet {
-			prof.Scale = it.ToneScale
-			prof.Density = it.ToneDensity
-			prof.Angle = it.ToneAngle
-			if it.TonePattern > 0 {
-				prof.Pattern = it.TonePattern
-			}
-		} else if it.ToneScale > 0 {
-			prof.Scale = it.ToneScale
-		}
+		prof := ItemToneProfile(it)
 		it.Box = ToneApply(layer, it.Points, it.Widths, prof, it.Color)
 	case ToolHighlight:
 		r := rectFrom(it.Start, it.End)

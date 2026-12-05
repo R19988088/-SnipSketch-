@@ -54,8 +54,8 @@ func tonePattern(pattern int, x, y float64, p ToneProfile) float64 {
 
 	cellX := floor(rx / period)
 	cellY := floor(ry / period)
-	offX := (hashUnit(cellX, cellY, 91) * 2 - 1) * jitter
-	offY := (hashUnit(cellX, cellY, 131) * 2 - 1) * jitter
+	offX := (hashUnit(cellX, cellY, 91)*2 - 1) * jitter
+	offY := (hashUnit(cellX, cellY, 131)*2 - 1) * jitter
 	jx := rx - offX*period
 	jy := ry - offY*period
 
@@ -136,6 +136,13 @@ func ToneApply(layer *Image, pts []Pt, widths []float64, prof ToneProfile, ink C
 		}
 		return ToneApplySegment(layer, pts[0], pts[0], w/2, w/2, prof, ink)
 	}
+	// 起笔那一下的圆点：实时绘制时 beginAnnotation 会先落一颗，重放必须补上，
+	// 否则每次整层重建起点都会比手绘的浅一颗——"网点越液化越变"的根。
+	w0 := 1.0
+	if len(widths) > 0 {
+		w0 = widths[0]
+	}
+	box = unionRect(box, ToneApplySegment(layer, pts[0], pts[0], w0/2, w0/2, prof, ink))
 	for i := 1; i < len(pts); i++ {
 		wa, wb := 1.0, 1.0
 		if i-1 < len(widths) {
@@ -152,13 +159,57 @@ func ToneApply(layer *Image, pts []Pt, widths []float64, prof ToneProfile, ink C
 // ToneApplySegment 把 a→b 一段胶囊覆盖转成网点，返回改动区域。
 // ink 是网点颜色：点内用它替换内容，点外保留原像素。
 func ToneApplySegment(layer *Image, a, b Pt, ra, rb float64, prof ToneProfile, ink Color) Rect {
+	return toneSegment(layer, a, b, ra, rb, prof, ink, Rect{})
+}
+
+// ToneApplyClip 和 ToneApply 一样，但只往 clip 里面画：液化提笔后网点只动了一小块，
+// 没必要整层重画——清掉这块、按几何重画这块，结果和整层重建逐像素一致。
+func ToneApplyClip(layer *Image, pts []Pt, widths []float64, prof ToneProfile, ink Color, clip Rect) Rect {
+	if layer == nil || !layer.Valid() || len(pts) == 0 {
+		return Rect{}
+	}
+	clip = clip.Intersect(Rect{0, 0, layer.W, layer.H})
+	if clip.Empty() {
+		return Rect{}
+	}
+	var box Rect
+	if len(pts) == 1 {
+		w := 1.0
+		if len(widths) > 0 {
+			w = widths[0]
+		}
+		return toneSegment(layer, pts[0], pts[0], w/2, w/2, prof, ink, clip)
+	}
+	w0 := 1.0
+	if len(widths) > 0 {
+		w0 = widths[0]
+	}
+	box = unionRect(box, toneSegment(layer, pts[0], pts[0], w0/2, w0/2, prof, ink, clip))
+	for i := 1; i < len(pts); i++ {
+		wa, wb := 1.0, 1.0
+		if i-1 < len(widths) {
+			wa = widths[i-1]
+		}
+		if i < len(widths) {
+			wb = widths[i]
+		}
+		box = unionRect(box, toneSegment(layer, pts[i-1], pts[i], wa/2, wb/2, prof, ink, clip))
+	}
+	return box
+}
+
+// toneSegment 画一段胶囊的网点，clip 为空表示整层（ToneApplySegment 的语义）。
+func toneSegment(layer *Image, a, b Pt, ra, rb float64, prof ToneProfile, ink Color, clip Rect) Rect {
 	if layer == nil || !layer.Valid() {
 		return Rect{}
 	}
 	if ra < 0.3 && rb < 0.3 {
 		return Rect{}
-    }
+	}
 	box := BoundsOf([]Pt{a, b}, maxF(ra, rb)+3).ToRect().Intersect(Rect{0, 0, layer.W, layer.H})
+	if !clip.Empty() {
+		box = box.Intersect(clip)
+	}
 	if box.Empty() {
 		return Rect{}
 	}
@@ -167,6 +218,7 @@ func ToneApplySegment(layer *Image, a, b Pt, ra, rb float64, prof ToneProfile, i
 	applyToneCover(layer, box, cov, prof, ink)
 	return box
 }
+
 
 func applyToneCover(layer *Image, box Rect, cov []float64, prof ToneProfile, ink Color) {
 	pat := prof.Pattern

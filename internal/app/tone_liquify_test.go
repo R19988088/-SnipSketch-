@@ -118,3 +118,55 @@ func TestLiquifyKeepsToneLossless(t *testing.T) {
 		t.Fatalf("液化后调密度网点没按几何重算，差 %d 个像素", d)
 	}
 }
+
+// 液化提笔后网点只重画被推动的那一小块，结果必须和整层重建逐像素一致：
+// 否则没被推动的网点边上会出现接缝（局部重画漏了/多了一颗点）。
+func TestLiquifyTonePartialRebuildMatchesFull(t *testing.T) {
+	a := newTestApp(t)
+	a.TonePattern = 2
+	a.ToneDiameter = 24
+	a.ToneDensity = 60
+	a.ToneAngle = 45
+	a.ToneScale = 1
+	a.ToneProfiles[1] = core.ToneProfile{Density: 60, Angle: 45, Scale: 1, Pattern: 2}
+
+	a.Color = core.RGB(0, 0, 0)
+	drawToneForTest(a, 620, 380) // 会被液化推到的带
+	drawToneForTest(a, 620, 760) // 远处的带，不能被碰
+	preTone := a.Tone.Clone()
+	far := a.Items[1].Box
+
+	a.Tool = core.ToolLiquify
+	a.LiquifyDiameter = 80
+	a.beginAnnotation(core.Pt{X: 620, Y: 500}, 1, false)
+	for i := 1; i <= 6; i++ {
+		a.PointerMove(core.Pt{X: 620, Y: 500 - float64(i)*24}, 1, false)
+	}
+	a.PointerUp(core.Pt{X: 620, Y: 356}, 1, false)
+	a.Commit()
+
+	// 1) 远处的网点一个像素都不能动
+	if d := countDiffPixels(a.Tone, preTone, far.Expand(6)); d != 0 {
+		t.Fatalf("液化碰到了没被推动的网点: %d 像素", d)
+	}
+
+	// 2) 整层必须等于"按映射几何全量重建"的结果
+	warp := a.toneWarpMap()
+	full := core.NewImage(a.Tone.W, a.Tone.H)
+	for i := range a.Items {
+		it := a.Items[i]
+		if it.Tool != core.ToolTone {
+			continue
+		}
+		pts := it.Points
+		if m, ok := warp[it.Seq]; ok && len(m) == len(it.Points) {
+			pts = m
+		}
+		cp := it
+		cp.Points = pts
+		core.RenderItem(&cp, full, a.Src, a.TextR)
+	}
+	if d := countDiffPixels(a.Tone, full, a.Tone.Bounds()); d != 0 {
+		t.Fatalf("局部重画和整层重建不一致: %d 像素（会有接缝）", d)
+	}
+}

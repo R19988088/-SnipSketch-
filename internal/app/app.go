@@ -555,7 +555,12 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 			if len(a.curItem.Points) >= 2 {
 				// 先把"这支液化把已有网点推到哪儿"记下来，再落 Item：
 				// 网点不参与像素采样，靠这份几何映射被无损液化。
-				a.curItem.ToneWarp = a.captureToneWarp()
+				var toneWarp []core.ToneWarpEntry
+				var toneMoved core.Rect
+				if !a.liqDirty.Empty() {
+					toneWarp, toneMoved = a.captureToneWarp()
+					a.curItem.ToneWarp = toneWarp
+				}
 				// 提笔提交：拖动期是廉价的双线性预览，这里用最终位移场把整段
 				// 液化区域从开始时的快照重画一遍（Catmull-Rom），成品只留这一份。
 				if a.liquifySnap != nil && a.liquifyField != nil && !a.liqDirty.Empty() {
@@ -565,10 +570,14 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 				}
 				a.Items = append(a.Items, *a.curItem)
 				a.Redo = nil
-				if a.Tone != nil {
-					oldBox := a.toneBox
-					a.toneBox = a.renderToneLayer(nil)
-					a.Invalidate(unionBox(oldBox, a.toneBox).Add(a.Sel.X, a.Sel.Y, 0, 0))
+				// 网点只重画"真正被推动的点"那一块：没被推过的网点一个像素都不碰，
+				// 短笔画也不用按笔刷半径三倍去铺一大片。
+				if a.Tone != nil && a.Tone.Valid() && !toneMoved.Empty() {
+					area := toneMoved.Expand(int(a.maxToneRadius()) + 3)
+					if box := a.renderToneBox(area); !box.Empty() {
+						a.toneBox = a.toneUnionBox()
+						a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
+					}
 				}
 			}
 			a.curItem = nil
@@ -678,7 +687,12 @@ func (a *App) replayItems(clip core.Rect) {
 		}
 		core.RenderItem(it, a.Layer, a.Src, a.TextR)
 	}
-	a.renderToneLayer(nil)
+	if clip.Empty() {
+		a.renderToneLayer()
+		return
+	}
+	// 只重画重放区域附近的网点，不要整层重建
+	a.renderToneBox(clip.Expand(int(a.maxToneRadius()) + 4))
 }
 
 // toneWarpMap 汇总所有液化记录：网点编号 → 映射后的几何（后画的液化自动覆盖先画的）。
@@ -699,9 +713,9 @@ func (a *App) toneWarpMap() map[uint64][]core.Pt {
 	return m
 }
 
-// renderToneLayer 整层重算网点；live 非空时再叠一层"正在拖动"的位移场做预览。
-// 返回网点层这次的总包围盒（供失效用）。网点永远按几何重画，所以无损。
-func (a *App) renderToneLayer(live *core.LiquifyField) core.Rect {
+// renderToneLayer 整层重算网点（撤销/重建/改网屏参数时用）。
+// 网点永远按几何重画，所以无损。
+func (a *App) renderToneLayer() core.Rect {
 	if a.Tone == nil || !a.Tone.Valid() {
 		return core.Rect{}
 	}
@@ -717,13 +731,6 @@ func (a *App) renderToneLayer(live *core.LiquifyField) core.Rect {
 		if mapped, ok := warp[it.Seq]; ok && len(mapped) == len(it.Points) {
 			pts = mapped
 		}
-		if live != nil {
-			mapped := make([]core.Pt, len(pts))
-			for k := range pts {
-				mapped[k] = live.MapPoint(pts[k])
-			}
-			pts = mapped
-		}
 		copyIt := *it
 		copyIt.Points = pts
 		core.RenderItem(&copyIt, a.Tone, a.Src, a.TextR)
@@ -731,6 +738,59 @@ func (a *App) renderToneLayer(live *core.LiquifyField) core.Rect {
 		box = unionBox(box, copyIt.Box)
 	}
 	return box
+}
+
+// renderToneBox 只重算 area 这一块网点：先清掉这块，再把所有网点按当前几何
+// 裁剪到这块重画。液化提笔后网点只动了一小块，整层重建等于白白重画全图——
+// 这就是"液化网点部分很卡"的根。
+func (a *App) renderToneBox(area core.Rect) core.Rect {
+	if a.Tone == nil || !a.Tone.Valid() || area.Empty() {
+		return core.Rect{}
+	}
+	area = area.Intersect(a.Tone.Bounds())
+	if area.Empty() {
+		return core.Rect{}
+	}
+	a.Tone.ClearRect(area)
+	warp := a.toneWarpMap()
+	for i := range a.Items {
+		it := &a.Items[i]
+		if it.Tool != core.ToolTone || len(it.Points) == 0 {
+			continue
+		}
+		pts := it.Points
+		if mapped, ok := warp[it.Seq]; ok && len(mapped) == len(it.Points) {
+			pts = mapped
+		}
+		copyIt := *it
+		copyIt.Points = pts
+		it.Box = core.ToneBounds(&copyIt) // 几何变了，Box 跟着重算
+		if it.Box.Intersect(area).Empty() {
+			continue
+		}
+		core.ToneApplyClip(a.Tone, pts, it.Widths, core.ItemToneProfile(it), it.Color, area)
+	}
+	return area
+}
+
+// maxToneRadius 返回所有网点里最大的点半径，用来给"只重画一块"的裁剪区留边。
+func (a *App) maxToneRadius() float64 {
+	rad := 0.0
+	for i := range a.Items {
+		it := &a.Items[i]
+		if it.Tool != core.ToolTone {
+			continue
+		}
+		if it.Width/2 > rad {
+			rad = it.Width / 2
+		}
+		for _, w := range it.Widths {
+			if w/2 > rad {
+				rad = w / 2
+			}
+		}
+	}
+	return rad
 }
 
 // toneUnionBox 返回当前所有网点 Item 的包围盒并集。
@@ -746,12 +806,15 @@ func (a *App) toneUnionBox() core.Rect {
 }
 
 // captureToneWarp 把当前液化位移场记到每颗已有网点的几何上。
-func (a *App) captureToneWarp() []core.ToneWarpEntry {
+// 同时返回"真正被推动的那些网点点"的包围盒——液化只重画这一小块，
+// 而不是拿整段液化区域去重画网点（那是主要耗时）。
+func (a *App) captureToneWarp() ([]core.ToneWarpEntry, core.Rect) {
 	if a.liquifyField == nil || a.Tone == nil {
-		return nil
+		return nil, core.Rect{}
 	}
 	warp := a.toneWarpMap()
 	var out []core.ToneWarpEntry
+	var moved core.Rect
 	for i := range a.Items {
 		it := &a.Items[i]
 		if it.Tool != core.ToolTone || len(it.Points) == 0 {
@@ -762,12 +825,21 @@ func (a *App) captureToneWarp() []core.ToneWarpEntry {
 			base = mapped
 		}
 		pts := make([]core.Pt, len(base))
+		any := false
 		for k := range base {
 			pts[k] = a.liquifyField.MapPoint(base[k])
+			if pts[k] != base[k] {
+				any = true
+				moved = unionBox(moved, core.Rect{X: int(base[k].X), Y: int(base[k].Y), W: 1, H: 1})
+				moved = unionBox(moved, core.Rect{X: int(pts[k].X), Y: int(pts[k].Y), W: 1, H: 1})
+			}
+		}
+		if !any {
+			continue
 		}
 		out = append(out, core.ToneWarpEntry{Seq: it.Seq, Points: pts})
 	}
-	return out
+	return out, moved
 }
 
 func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
@@ -1214,7 +1286,7 @@ func (a *App) repaintToneItems(r core.Rect) {
 		return
 	}
 	oldBox := a.toneUnionBox()
-	newBox := a.renderToneLayer(nil)
+	newBox := a.renderToneLayer()
 	a.toneBox = newBox
 	a.Invalidate(unionBox(oldBox, newBox).Add(a.Sel.X, a.Sel.Y, 0, 0))
 }
