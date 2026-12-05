@@ -55,6 +55,18 @@ func TestPointerIsPenUsesPointerType(t *testing.T) {
 	}
 }
 
+// 笔被驱动报成 PT_MOUSE 时，只能靠 WinTab 带压按下包认回来。
+func TestWintabPenContact(t *testing.T) {
+	w := Window{wtCtx: 1, wtAt: time.Now(), wtDown: true, wtPressure: 0.3}
+	if !w.wintabPenContact() {
+		t.Fatal("WinTab 带压按下包应识别为笔")
+	}
+	w.wtDown = false
+	if w.wintabPenContact() {
+		t.Fatal("WinTab 悬停/鼠标包不能识别为笔")
+	}
+}
+
 // 鼠标按下要切断上一支笔的取压状态，否则再换回数位板会把旧笔压带进新笔画。
 func TestMouseContactResetsPenPressure(t *testing.T) {
 	w := Window{

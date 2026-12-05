@@ -91,11 +91,15 @@ type Window struct {
 	wtSeenDown bool
 	// penLast/penHas 是本次笔画保持的上一次压力。WinTab 断流时沿用它，
 	// 绝不塌到兜底值——旧实现里"断流返回 0.05"正是笔迹忽粗忽细的直接原因。
-	penLast    float64
-	penHas     bool
-	strokeOn   bool
-	toast      string
-	toastUntil time.Time
+	penLast  float64
+	penHas   bool
+	strokeOn bool
+	// penStrokeActive 表示当前这笔已经确认是数位板（而不是鼠标）。
+	// 有些 Wacom 在 Windows Ink 关闭时把笔发成 PT_MOUSE，只能靠 WinTab 的
+	// 按下包把它认回来；整笔都要沿用这个判定，不能只在按下那一帧认。
+	penStrokeActive bool
+	toast           string
+	toastUntil      time.Time
 	// toastNext 是后台线程要回主线程显示的那句话；锁只保护这一个字段。
 	toastMu   sync.Mutex
 	toastNext string
@@ -835,6 +839,20 @@ func (w *Window) resetPenPressureForMouse() {
 	w.wtSeenDown = false
 	w.penHas = false
 	w.penLast = 0
+	w.penStrokeActive = false
+}
+
+// wintabPenContact 判断 WinTab 这一帧是否真的有一支笔压着。
+// 用于 PointerType 报成鼠标、但实际是笔的 Wacom 兼容模式。
+// 只认带压的按下包；笔悬停和鼠标都不会命中。
+func (w *Window) wintabPenContact() bool {
+	if w.wtCtx == 0 {
+		return false
+	}
+	if !w.wtFresh() {
+		w.pollWintab()
+	}
+	return w.wtFresh() && w.wtDown && w.wtPressure > 0
 }
 
 // firstDabPressure 给每一笔的第一针定压：数位板固定 0.01，鼠标/触摸固定 100%。
@@ -888,6 +906,18 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 		}
 	}
 	isPen := pointerIsPen(pi.PointerType, penOK != 0)
+	if !isPen && (message == wmPointerDown || w.strokeOn) && w.wintabPenContact() {
+		// 少数 Wacom 驱动在 Ink 关闭时把笔报成 PT_MOUSE；WinTab 有带压按下包
+		// 就把它认回笔，否则走鼠标分支会把整笔压成 100%。
+		isPen = true
+	}
+	if message == wmPointerDown {
+		w.penStrokeActive = isPen
+	} else if w.penStrokeActive {
+		// 一笔已经确认是笔，后续 update/up 即使 WinTab 这一帧没包、PointerType
+		// 仍报鼠标，也必须继续按笔处理，否则抬笔会被压成满压。
+		isPen = true
+	}
 	if !isPen && message == wmPointerDown && !w.strokeOn {
 		// 鼠标/触摸按下是明确的输入源切换，丢掉上一支笔的旧压力。
 		w.resetPenPressureForMouse()
@@ -915,7 +945,7 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 		pSetCapture.Call(w.hwnd)
 		w.pointerDown = true
 		w.dragging = true
-		tracef("DOWN pen=%v p=%.3f wt=%.3f wtdown=%v src=%s at=%.0f,%.0f", isPen, pressure, w.wtPressure, w.wtDown, w.app.PenSource, x, y)
+		tracef("DOWN pen=%v pt=%d p=%.3f wt=%.3f wtdown=%v src=%s at=%.0f,%.0f", isPen, pi.PointerType, pressure, w.wtPressure, w.wtDown, w.app.PenSource, x, y)
 		w.app.PointerDown(core.Pt{X: x, Y: y}, pressure, isPen)
 		w.refresh()
 	case wmPointerUpdate:
@@ -923,11 +953,12 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 		w.refreshMove()
 	case wmPointerUp:
 		if w.pointerDown {
-			tracef("UP pen=%v p=%.3f wt=%.3f wtdown=%v src=%s at=%.0f,%.0f", isPen, pressure, w.wtPressure, w.wtDown, w.app.PenSource, x, y)
+			tracef("UP pen=%v pt=%d p=%.3f wt=%.3f wtdown=%v src=%s at=%.0f,%.0f", isPen, pi.PointerType, pressure, w.wtPressure, w.wtDown, w.app.PenSource, x, y)
 			w.app.PointerUp(core.Pt{X: x, Y: y}, pressure, isPen)
 			w.pointerDown = false
 			w.dragging = false
 			w.strokeOn = false
+			w.penStrokeActive = false
 			pReleaseCapture.Call()
 		}
 		w.refresh()
@@ -957,29 +988,40 @@ func (w *Window) handleMouse(message, lParam uintptr) { // 笔事件与鼠标事
 	pGetCursorPos.Call(uintptr(unsafe.Pointer(&cp)))
 	x := float64(cp.X - int32(w.vx))
 	y := float64(cp.Y - int32(w.vy))
+	penInput := false
 	if message == wmLButtonDown {
 		// 鼠标兜底路径也要切断上一支笔的旧压力，避免切换设备后沿用旧笔压。
 		// 但笔自己的 pointer down 还在进行时，成对的鼠标消息不能反过来清掉笔压。
 		if !w.pointerDown && !w.strokeOn {
-			w.resetPenPressureForMouse()
+			penInput = w.wintabPenContact()
+			if !penInput {
+				w.resetPenPressureForMouse()
+			}
 		}
+		w.penStrokeActive = penInput
 		w.strokeOn = true
+	} else if message == wmMouseMove || message == wmLButtonUp {
+		penInput = w.penStrokeActive
 	}
-	pressure, src := w.penPressure(false, 1, false)
+	pressure, src := w.penPressure(penInput, 1, false)
+	if message == wmLButtonDown {
+		pressure = firstDabPressure(penInput, wmPointerDown, pressure)
+	}
 	w.app.PenSource = src
 	switch message {
 	case wmLButtonDown:
 		pSetCapture.Call(w.hwnd)
 		w.dragging = true
-		w.app.PointerDown(core.Pt{X: x, Y: y}, pressure, false)
+		w.app.PointerDown(core.Pt{X: x, Y: y}, pressure, penInput)
 		w.refresh()
 	case wmMouseMove:
-		w.app.PointerMove(core.Pt{X: x, Y: y}, pressure, false)
+		w.app.PointerMove(core.Pt{X: x, Y: y}, pressure, penInput)
 		w.refreshMove()
 	case wmLButtonUp:
-		w.app.PointerUp(core.Pt{X: x, Y: y}, pressure, false)
+		w.app.PointerUp(core.Pt{X: x, Y: y}, pressure, penInput)
 		w.dragging = false
 		w.strokeOn = false
+		w.penStrokeActive = false
 		pReleaseCapture.Call()
 		w.refresh()
 	case wmRButtonDown:
