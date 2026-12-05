@@ -40,47 +40,86 @@ func (p ToneProfile) clamped() ToneProfile {
 
 // tonePattern 返回某个屏幕坐标处的网屏值（0..1），pattern 取 1..6。
 func tonePattern(pattern int, x, y float64, p ToneProfile) float64 {
+	return newToneSampler(p).at(x, y)
+}
+
+// toneSampler 把 profile 的 clamp / cos / sin / 周期预先算好。
+// applyToneCover 每个像素都会取一次网屏值，旧实现每像素重新 clamp、算 cos/sin，
+// 4K 液化预览时这里就是最大热点。所有参数对一张图是常量，预计算一次即可。
+type toneSampler struct {
+	pattern   int
+	density   float64
+	scale     float64
+	jitter    float64
+	cosine    float64
+	sine      float64
+	period    float64
+	dotRadius float64
+	lineWidth float64
+	aa        float64
+}
+
+func newToneSampler(p ToneProfile) toneSampler {
 	p = p.clamped()
-	density := p.Density
+	pattern := p.Pattern
+	if pattern < 1 || pattern > 6 {
+		pattern = 1
+	}
 	angle := p.Angle * 0.01745329252
-	scale := p.Scale
-	jitter := p.Jitter * 0.0045
+	return toneSampler{
+		pattern:   pattern,
+		density:   p.Density,
+		scale:     p.Scale,
+		jitter:    p.Jitter * 0.0045,
+		cosine:    cos(angle),
+		sine:      sin(angle),
+		period:    maxF(2, 12*p.Scale),
+		dotRadius: 0.04 + p.Density*0.004,
+		lineWidth: 0.02 + p.Density*0.0014,
+		aa:        1.0 / maxF(2, 12*p.Scale),
+	}
+}
 
-	cosine := cos(angle)
-	sine := sin(angle)
-	rx := x*cosine + y*sine
-	ry := -x*sine + y*cosine
-	period := maxF(2, 12*scale)
+func (s toneSampler) at(x, y float64) float64 {
+	rx := x*s.cosine + y*s.sine
+	ry := -x*s.sine + y*s.cosine
 
-	cellX := floor(rx / period)
-	cellY := floor(ry / period)
-	offX := (hashUnit(cellX, cellY, 91)*2 - 1) * jitter
-	offY := (hashUnit(cellX, cellY, 131)*2 - 1) * jitter
-	jx := rx - offX*period
-	jy := ry - offY*period
+	jx, jy := rx, ry
+	if s.jitter != 0 {
+		cellX := floor(rx / s.period)
+		cellY := floor(ry / s.period)
+		offX := (hashUnit(cellX, cellY, 91)*2 - 1) * s.jitter
+		offY := (hashUnit(cellX, cellY, 131)*2 - 1) * s.jitter
+		jx = rx - offX*s.period
+		jy = ry - offY*s.period
+	}
 
-	localX := frac(jx/period) - 0.5
-	localY := frac(jy/period) - 0.5
-	aa := 1.0 / period
+	localX := frac(jx/s.period) - 0.5
+	localY := frac(jy/s.period) - 0.5
+	ax := localX
+	if ax < 0 {
+		ax = -ax
+	}
+	ay := localY
+	if ay < 0 {
+		ay = -ay
+	}
 
-	dotRadius := 0.04 + density*0.004
-	lineWidth := 0.02 + density*0.0014
-
-	switch pattern {
+	switch s.pattern {
 	case 3:
 		// 砂点：把格子再细分，随机撒点，密度越高点越粗
-		return specklePattern(jx, jy, scale, density)
+		return specklePattern(jx, jy, s.scale, s.density)
 	case 4, 5:
-		return 1 - smoothstep(lineWidth-aa, lineWidth+aa, abs(localY))
+		return 1 - smoothstep(s.lineWidth-s.aa, s.lineWidth+s.aa, ay)
 	case 6:
-		lineA := 1 - smoothstep(lineWidth-aa, lineWidth+aa, abs(localY))
-		lineB := 1 - smoothstep(lineWidth-aa, lineWidth+aa, abs(localX))
+		lineA := 1 - smoothstep(s.lineWidth-s.aa, s.lineWidth+s.aa, ay)
+		lineB := 1 - smoothstep(s.lineWidth-s.aa, s.lineWidth+s.aa, ax)
 		if lineB > lineA {
 			return lineB
 		}
 		return lineA
 	default:
-		return 1 - smoothstep(dotRadius-aa, dotRadius+aa, sqrt(localX*localX+localY*localY))
+		return 1 - smoothstep(s.dotRadius-s.aa, s.dotRadius+s.aa, sqrt(localX*localX+localY*localY))
 	}
 }
 
@@ -110,7 +149,12 @@ func smoothstep(edge0, edge1, x float64) float64 {
 		}
 		return 1
 	}
-	t := clampF((x-edge0)/(edge1-edge0), 0, 1)
+	t := (x - edge0) / (edge1 - edge0)
+	if t < 0 {
+		t = 0
+	} else if t > 1 {
+		t = 1
+	}
 	return t * t * (3 - 2*t)
 }
 
@@ -220,18 +264,15 @@ func toneSegment(layer *Image, a, b Pt, ra, rb float64, prof ToneProfile, ink Co
 }
 
 func applyToneCover(layer *Image, box Rect, cov []float64, prof ToneProfile, ink Color) {
-	pat := prof.Pattern
-	if pat < 1 || pat > 6 {
-		pat = 1
-	}
 	inkA := float64(ink.A) / 255
+	sampler := newToneSampler(prof)
 	for y := 0; y < box.H; y++ {
 		for x := 0; x < box.W; x++ {
 			c := cov[y*box.W+x]
 			if c <= 0.01 {
 				continue
 			}
-			k := c * tonePattern(pat, float64(box.X+x)+0.5, float64(box.Y+y)+0.5, prof) * inkA
+			k := c * sampler.at(float64(box.X+x)+0.5, float64(box.Y+y)+0.5) * inkA
 			if k <= 0.002 {
 				continue
 			}

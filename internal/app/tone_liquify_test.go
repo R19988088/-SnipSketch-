@@ -2,6 +2,7 @@ package app
 
 import (
 	"testing"
+	"time"
 
 	"sketchshot/internal/core"
 	"sketchshot/internal/ui"
@@ -177,7 +178,136 @@ func TestLiquifyToneSparseSegmentsStayLossless(t *testing.T) {
 }
 
 // 斜穿瓦片角的长段：精确的"线段到矩形距离"必须把每个被胶囊碰到的瓦片都标上，
-// 否则提笔后那些瓦片会留下拖动期的糊边（网点破损）。
+// 液化拖动期、还没松手时，网点就必须是"按当前位移场几何重画"的清晰图样，
+// 不能先用双线性把网点像素搬过去、等提笔再还原重画。否则用户看到的是
+// 先糊/先扭一下再跳回清晰图样，和 picSSS 的 0 延迟不一致。
+func TestLiquifyTonePreviewIsGeometricBeforePointerUp(t *testing.T) {
+	a := newTestApp(t)
+	a.TonePattern = 2
+	a.ToneDiameter = 24
+	a.ToneDensity = 60
+	a.ToneAngle = 45
+	a.ToneScale = 1
+	a.ToneProfiles[1] = core.ToneProfile{Density: 60, Angle: 45, Scale: 1, Pattern: 2}
+
+	drawToneForTest(a, 620, 380)
+	if len(a.Items) == 0 || a.Items[len(a.Items)-1].Tool != core.ToolTone {
+		t.Fatal("测试网点没画出来")
+	}
+
+	a.Tool = core.ToolLiquify
+	a.LiquifyDiameter = 90
+	a.beginAnnotation(core.Pt{X: 620, Y: 520}, 1, false)
+	a.PointerMove(core.Pt{X: 620, Y: 470}, 1, false)
+	a.PointerMove(core.Pt{X: 620, Y: 420}, 1, false)
+
+	// 拖动中：预览几何必须至少有一条网点动了
+	if len(a.liqTonePreview) == 0 {
+		t.Fatal("拖动期没有网点几何预览")
+	}
+
+	// 按拖动期的映射几何全量重建一份参考图，拖动中的 Tone 必须逐像素等于它。
+	warp := a.toneWarpMap()
+	if warp == nil {
+		warp = make(map[uint64][]core.Pt)
+	}
+	for seq, pts := range a.liqTonePreview {
+		warp[seq] = pts
+	}
+	full := core.NewImage(a.Tone.W, a.Tone.H)
+	for i := range a.Items {
+		it := a.Items[i]
+		if it.Tool != core.ToolTone {
+			continue
+		}
+		pts := it.Points
+		if m, ok := warp[it.Seq]; ok && len(m) == len(it.Points) {
+			pts = m
+		}
+		cp := it
+		cp.Points = pts
+		core.RenderItem(&cp, full, a.Src, a.TextR)
+	}
+	if d := countDiffPixels(a.Tone, full, a.Tone.Bounds()); d != 0 {
+		t.Fatalf("拖动期网点不是几何重画：和当前映射全量重建差 %d 像素（还是双线性预览）", d)
+	}
+
+	// 松手后不允许再靠"还原快照"把网点改回来：此时 Tone 必须仍然等于同一张几何图。
+	a.PointerUp(core.Pt{X: 620, Y: 380}, 1, false)
+	a.Commit()
+	full2 := core.NewImage(a.Tone.W, a.Tone.H)
+	warp2 := a.toneWarpMap()
+	for i := range a.Items {
+		it := a.Items[i]
+		if it.Tool != core.ToolTone {
+			continue
+		}
+		pts := it.Points
+		if m, ok := warp2[it.Seq]; ok && len(m) == len(it.Points) {
+			pts = m
+		}
+		cp := it
+		cp.Points = pts
+		core.RenderItem(&cp, full2, a.Src, a.TextR)
+	}
+	if d := countDiffPixels(a.Tone, full2, a.Tone.Bounds()); d != 0 {
+		t.Fatalf("松手后网点和几何重建差 %d 像素", d)
+	}
+}
+
+func TestLiquifyTonePreviewFrameCost(t *testing.T) {
+	a := newTestApp(t)
+	a.TonePattern = 2
+	a.ToneDiameter = 24
+	a.ToneDensity = 60
+	a.ToneAngle = 45
+	a.ToneScale = 1
+	a.ToneProfiles[1] = core.ToneProfile{Density: 60, Angle: 45, Scale: 1, Pattern: 2}
+	a.Tone = core.NewImage(a.Layer.W, a.Layer.H)
+	for s := 0; s < 10; s++ {
+		var pts []core.Pt
+		widths := make([]float64, 0, 40)
+		for k := 0; k < 40; k++ {
+			pts = append(pts, core.Pt{X: 120 + float64(s)*90, Y: 100 + float64(k)*12})
+			widths = append(widths, 28)
+		}
+		a.Items = append(a.Items, core.Item{
+			Tool:        core.ToolTone,
+			Points:      pts,
+			Widths:      widths,
+			Color:       core.RGB(0, 0, 0),
+			ToneSet:     true,
+			TonePattern: 2,
+			ToneDensity: 60,
+			ToneAngle:   45,
+			ToneScale:   1,
+			Seq:         uint64(s + 1),
+		})
+	}
+	a.renderToneLayer()
+	a.Tool = core.ToolLiquify
+	a.LiquifyDiameter = 463
+	a.LiqStrength = 1
+	a.LiquifyMode = 0
+	a.beginAnnotation(core.Pt{X: 560, Y: 600}, 1, false)
+	const n = 24
+	start := time.Now()
+	var moveTotal, commitTotal time.Duration
+	for i := 0; i < n; i++ {
+		t0 := time.Now()
+		a.PointerMove(core.Pt{X: 560 + float64(i)*8, Y: 600 - float64(i)*20}, 1, false)
+		moveTotal += time.Since(t0)
+		t0 = time.Now()
+		a.Commit()
+		commitTotal += time.Since(t0)
+	}
+	per := time.Since(start) / n
+	t.Logf("网点液化预览 %d 帧：平均 %v（PointerMove %v，Commit %v）", n, per, moveTotal/n, commitTotal/n)
+	if per > 30*time.Millisecond {
+		t.Errorf("网点液化预览平均 %v，超过 30ms", per)
+	}
+}
+
 func TestToneTileMaskSegmentCoversDiagonal(t *testing.T) {
 	m := newToneTileMask(2000, 2000)
 	a := core.Pt{X: 10, Y: 10}

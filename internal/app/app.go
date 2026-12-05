@@ -112,10 +112,10 @@ type App struct {
 	toneBox core.Rect
 	// liqDirty 是本次液化真正改过的区域：提笔提交只在这块里重采样。
 	liqDirty core.Rect
-	// liqToneDirty 记录拖动期网点预览真正被双线性搬过的每块矩形。
-	// 提笔时先把这些块从快照还原，再只重画"网点被推动"的瓦片；
-	// 否则预览留下的糊边会留在没被标到的瓦片上——用户看到的"网点破损"。
-	liqToneDirty []core.Rect
+	// liqTonePreview 是拖动期每一条网点当前已画到屏幕上的几何。
+	// 网点不走像素双线性：每步按当前位移场把几何重画成清晰网屏，
+	// 旧位置和新位置一起清掉重画，所以松手不需要再还原/跳一次。
+	liqTonePreview map[uint64][]core.Pt
 	// 网点也走同一套压感稳定器：压力→笔径只有一条链路。
 	toneStab    *core.Stabilizer
 	toneLast    core.Pt
@@ -133,9 +133,6 @@ type App struct {
 	// 液化期间的快照与位移场：一次拖动一套，收笔即释放。
 	liquifySnap  *core.Image
 	liquifyField *core.LiquifyField
-	// liqToneSnap 是网点层的拖动期快照：液化拖的时候网点跟着双线性走位，
-	// 提笔再用位移场把网点的几何重算回无损图样。
-	liqToneSnap *core.Image
 	// popupBox 记录上次画出的滑块面板区域，收起/移动时用来涂回背景。
 	popupBox core.Rect
 
@@ -613,33 +610,21 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 				}
 				a.Items = append(a.Items, *a.curItem)
 				a.Redo = nil
-				// 网点只重画"真正被推动"的瓦片：没被推过的网点一个像素都不碰，
-				// 对角线的包围盒里大片空区也不会跟着重画。
-				// 先把拖动期双线性预览搬过的块恢复成快照，清掉它们留下的糊边；
-				// 被推动的瓦片随后会清空并按几何重画。没有网点被推动时也要恢复，
-				// 否则笔刷边缘碰过、点心没动的网点会留下预览的糊边。
-				if a.Tone != nil && a.Tone.Valid() {
-					if a.liqToneSnap != nil {
-						for _, r := range a.liqToneDirty {
-							a.Tone.CopyRectFrom(a.liqToneSnap, r)
-							a.Invalidate(r.Add(a.Sel.X, a.Sel.Y, 0, 0))
-						}
-					}
-					if toneTiles != nil {
-						if box := a.renderToneTiles(toneTiles); !box.Empty() {
-							a.toneBox = a.toneUnionBox()
-							a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
-						}
+				// 网点在拖动期已经按几何清晰重画到最终位置，这里只补
+				// captureToneWarp 标出的瓦片，不再把预览还原成快照。
+				if a.Tone != nil && a.Tone.Valid() && toneTiles != nil {
+					if box := a.renderToneTiles(toneTiles); !box.Empty() {
+						a.toneBox = a.toneUnionBox()
+						a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 					}
 				}
 			}
 			a.curItem = nil
 			a.dragBox = core.Rect{}
 			a.liqDirty = core.Rect{}
-			a.liqToneDirty = a.liqToneDirty[:0]
 			a.liquifySnap = nil
 			a.liquifyField = nil
-			a.liqToneSnap = nil
+			a.liqTonePreview = nil
 			return
 		}
 		if a.curItem.Tool == core.ToolSelect {
@@ -1096,10 +1081,16 @@ func (m *toneTileMask) rectAt(i int) core.Rect {
 // renderToneTiles 只重画被标记的瓦片：液化提笔时这是"网点部分"的主要开销路径。
 // 瓦片丢给多个 worker 并行画（像素互不重叠），4K 下网点多的场景能快几倍。
 func (a *App) renderToneTiles(m *toneTileMask) core.Rect {
+	return a.renderToneTilesWithWarp(m, a.toneWarpMap())
+}
+
+// renderToneTilesWithWarp 用调用方给的几何映射重画瓦片。
+// 拖动期的液化 Item 还没落进 Items，toneWarpMap 看不到它当前这一步的映射，
+// 所以预览必须把"已提交映射 + 本步预览映射"一起传进来。
+func (a *App) renderToneTilesWithWarp(m *toneTileMask, warp map[uint64][]core.Pt) core.Rect {
 	if m == nil || m.empty() {
 		return core.Rect{}
 	}
-	warp := a.toneWarpMap()
 	draw := a.toneDrawList(warp)
 	var tiles []core.Rect
 	for i, on := range m.bits {
@@ -1211,6 +1202,80 @@ func (a *App) captureToneWarp() ([]core.ToneWarpEntry, *toneTileMask) {
 		return nil, nil
 	}
 	return out, tiles
+}
+
+// previewToneLiquify 在液化拖动的一步之后，按当前位移场把网点几何直接重画到屏幕。
+// 不采样网点像素：每个点从原始几何 MapPoint 到新位置，旧位置和新位置所在的瓦片
+// 一起清掉重画。这样拖动期就是最终清晰图样，松手不需要还原或再跳一次。
+func (a *App) previewToneLiquify(area core.Rect) core.Rect {
+	if a.Tone == nil || !a.Tone.Valid() || a.liquifyField == nil || a.Tone.W != a.liquifyField.W || a.Tone.H != a.liquifyField.H {
+		return core.Rect{}
+	}
+	warp := a.toneWarpMap()
+	if warp == nil {
+		warp = make(map[uint64][]core.Pt)
+	}
+	if a.liqTonePreview == nil {
+		a.liqTonePreview = make(map[uint64][]core.Pt)
+	}
+	for seq, pts := range a.liqTonePreview {
+		warp[seq] = pts
+	}
+	mask := newToneTileMask(a.Tone.W, a.Tone.H)
+	radius := a.LiquifyDiameter / 2
+	// 位移场单点最大位移是 max(16, radius*3)；用这个范围筛掉不可能被这一步
+	// 的场碰到的网点，避免每帧把整层几千颗点全部 MapPoint。
+	maxOff := maxF(16, radius*3)
+	reach := area.Expand(int(math.Ceil(maxOff)) + 4)
+	for i := range a.Items {
+		it := &a.Items[i]
+		if it.Tool != core.ToolTone || len(it.Points) == 0 {
+			continue
+		}
+		if !it.Box.Empty() && it.Box.Intersect(reach).Empty() {
+			continue
+		}
+		old, ok := a.liqTonePreview[it.Seq]
+		if !ok || len(old) != len(it.Points) {
+			old = it.Points
+		}
+		pts := make([]core.Pt, len(it.Points))
+		changed := false
+		for k, p := range it.Points {
+			q := a.liquifyField.MapPoint(p)
+			pts[k] = q
+			if q != old[k] {
+				changed = true
+				r := it.Width / 2
+				if k < len(it.Widths) && it.Widths[k] > 0 {
+					r = it.Widths[k] / 2
+				}
+				mask.mark(old[k].X, old[k].Y, r+3)
+				mask.mark(q.X, q.Y, r+3)
+			}
+		}
+		if !changed {
+			continue
+		}
+		// 段中间也会跟着端点动：整条旧段和新段按胶囊覆盖的瓦片都要清掉重画。
+		for k := 1; k < len(pts); k++ {
+			r := it.Width / 2
+			if k-1 < len(it.Widths) && it.Widths[k-1] > 0 {
+				r = it.Widths[k-1] / 2
+			}
+			if k < len(it.Widths) && it.Widths[k] > 0 && it.Widths[k]/2 > r {
+				r = it.Widths[k] / 2
+			}
+			mask.markSegment(old[k-1], old[k], r+3)
+			mask.markSegment(pts[k-1], pts[k], r+3)
+		}
+		warp[it.Seq] = pts
+		a.liqTonePreview[it.Seq] = pts
+	}
+	if mask.empty() {
+		return core.Rect{}
+	}
+	return a.renderToneTilesWithWarp(mask, warp)
 }
 
 func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
@@ -1366,15 +1431,11 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		// picSSS 的液化以"液化开始时的画面"为源，跨整次拖动累积一张位移场
 		a.liquifySnap = a.Layer.Clone()
 		a.liquifyField = core.NewLiquifyField(a.Layer.W, a.Layer.H)
-		if a.Tone != nil && a.Tone.Valid() {
-			a.liqToneSnap = a.Tone.Clone()
-		} else {
-			a.liqToneSnap = nil
-		}
 		a.toneBox = a.toneUnionBox()
+		// 网点拖动期按几何实时重画，不使用像素快照。
+		a.liqTonePreview = nil
 		// 拖动期的预览会一直覆盖 Layer，提笔才按快照重画一次。
 		a.liqDirty = core.Rect{}
-		a.liqToneDirty = a.liqToneDirty[:0]
 	case core.ToolTone:
 		// 网点走和画笔同一条链路：稳定器出压力 → 同一个 SizeForPressure 换笔径。
 		// 旧实现直接拿 a.Width（画笔直径）落段，工具条的「直径」只作用于第一个点，
@@ -1528,12 +1589,11 @@ func (a *App) updateLiquify(p core.Pt) {
 		// 提笔时再用最终位移场做一次 Catmull-Rom 提交（WarpRect）。
 		box := a.liquifyField.Step(a.liquifySnap, a.Layer, cx, cy, radius, 0, stepX, stepY, still, mode, true)
 		if !box.Empty() {
-			// 网点和图层走同一套位移：拖动期网点从快照双线性跟手，
-			// 否则图像在动、网点钉在原地，松手才"跳"过去。
-			if a.liqToneSnap != nil {
-				if tb := a.liquifyField.WarpRectFast(a.liqToneSnap, a.Tone, box); !tb.Empty() {
-					a.liqToneDirty = append(a.liqToneDirty, tb)
-				}
+			// 网点不能用双线性搬像素：每步直接按当前位移场重画几何网屏，
+			// 旧位置和新位置都清掉重画，拖动期和松手后是同一张图。
+			toneBox := a.previewToneLiquify(box)
+			if !toneBox.Empty() {
+				a.InvalidateRaw(toneBox.Add(a.Sel.X, a.Sel.Y, 0, 0))
 			}
 			// 逐块报脏，不并包围盒：一次长拖的包围盒会越滾越大，每帧都重合成一大片。
 			a.InvalidateRaw(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
