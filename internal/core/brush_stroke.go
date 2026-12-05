@@ -175,8 +175,8 @@ func (s *Stroke) stampNodeRects(p Pt, pressure float64, taper float64) []Rect {
 	if r <= 0 || r < 0.25 {
 		return nil
 	}
-	if r > 80 {
-		r = 80
+	if r > 300 {
+		r = 300
 	}
 	if taper < 1 {
 		r *= taper
@@ -372,7 +372,11 @@ func (s *Stroke) stampDisc(cx, cy, r, flow float64) Rect {
 			cov := clampF((r-d)/soft, 0, 1)
 			cov *= flow
 			if s.Preset.Grain > 0 {
-				g := hash01(x+y*7919, y, s.Seed)
+				// 颗粒必须按「图层绝对坐标」取噪声：重放时遮罩原点在包围盒左上角，
+				// 若用遮罩局部坐标，同一条笔重画一次颗粒就换一套（实时与重放的笔迹对不上）。
+				gx := x + s.OffsetX
+				gy := y + s.OffsetY
+				g := hash01(gx+gy*7919, gy, s.Seed)
 				cov *= 1 - s.Preset.Grain*(1-g)*0.9
 			}
 			if cov <= 0.002 {

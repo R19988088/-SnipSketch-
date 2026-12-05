@@ -88,6 +88,15 @@ type App struct {
 	stroke  *core.Stroke
 	mask    *core.Mask
 	curItem *core.Item
+	// Tone 是独立的网点层：网点只落在这里，永远叠在标注层之上。
+	// 对齐 picSSS 的 tone 纸（tone 掩码与 raster 分开存）：液化只推标注层，
+	// 网点一个像素都不会被采样；调密度/角度只是重算这张层，别的笔迹原样不动。
+	Tone *core.Image
+	// toneSeq 给网点发稳定编号：撤销/擦除会让 Items 下标变，编号不会。
+	// 液化的几何映射按编号记，网点被液化后仍然能按几何重算。
+	toneSeq uint64
+	// toneBox 是网点层当前的总包围盒，液化拖动时用它算失效区。
+	toneBox core.Rect
 	// 网点也走同一套压感稳定器：压力→笔径只有一条链路。
 	toneStab    *core.Stabilizer
 	toneLast    core.Pt
@@ -105,9 +114,6 @@ type App struct {
 	// 液化期间的快照与位移场：一次拖动一套，收笔即释放。
 	liquifySnap  *core.Image
 	liquifyField *core.LiquifyField
-	// toneMask 标记本次液化开始前所有网点的覆盖区；每一步液化后都要把这块恢复，
-	// 否则网点会被像素级推开——网点必须始终能按几何重算（调密度/角度不丢笔迹）。
-	toneMask []uint8
 	// popupBox 记录上次画出的滑块面板区域，收起/移动时用来涂回背景。
 	popupBox core.Rect
 
@@ -155,6 +161,7 @@ type App struct {
 	dirtyRects []core.Rect
 
 	preDrag   *core.Image // 拖动标注前标注层的副本
+	preTone   *core.Image // 同上，网点层的副本（移动工具要连网点一起搬）
 	dragBox   core.Rect
 	magBox    core.Rect
 	cursorBox core.Rect
@@ -534,6 +541,8 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 			// 单击也要提交，否则那一颗网点留在图层上、却撤销不掉。
 			a.updateTone(p, pressure)
 			a.toneStab = nil
+			a.toneSeq++
+			a.curItem.Seq = a.toneSeq
 			a.Items = append(a.Items, *a.curItem)
 			a.Redo = nil
 			a.curItem = nil
@@ -542,14 +551,21 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 		}
 		if a.curItem.Tool == core.ToolLiquify {
 			if len(a.curItem.Points) >= 2 {
+				// 先把"这支液化把已有网点推到哪儿"记下来，再落 Item：
+				// 网点不参与像素采样，靠这份几何映射被无损液化。
+				a.curItem.ToneWarp = a.captureToneWarp()
 				a.Items = append(a.Items, *a.curItem)
 				a.Redo = nil
+				if a.Tone != nil {
+					oldBox := a.toneBox
+					a.toneBox = a.renderToneLayer(nil)
+					a.Invalidate(unionBox(oldBox, a.toneBox).Add(a.Sel.X, a.Sel.Y, 0, 0))
+				}
 			}
 			a.curItem = nil
 			a.dragBox = core.Rect{}
 			a.liquifySnap = nil
 			a.liquifyField = nil
-			a.toneMask = nil
 			return
 		}
 		if a.curItem.Tool == core.ToolSelect {
@@ -560,9 +576,10 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 					a.Items[i].Translate(dx, dy)
 				}
 			}
-			// 标注层已在拖动中整体平移，无需重建
+			// 标注层与网点层已在拖动中整体平移，无需重建
 			a.curItem = nil
 			a.preDrag = nil
+			a.preTone = nil
 			a.dragBox = core.Rect{}
 			return
 		}
@@ -577,10 +594,14 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 		} else if a.preDrag != nil && !a.dragBox.Empty() {
 			// 拖得太小，把试画的痕迹擦掉
 			a.Layer.CopyRectFrom(a.preDrag, a.dragBox)
+			if a.preTone != nil && a.Tone != nil {
+				a.Tone.CopyRectFrom(a.preTone, a.dragBox)
+			}
 			a.Invalidate(a.dragBox.Add(a.Sel.X, a.Sel.Y, 0, 0))
 		}
 		a.curItem = nil
 		a.preDrag = nil
+		a.preTone = nil
 		a.dragBox = core.Rect{}
 	}
 }
@@ -607,6 +628,7 @@ func (a *App) toLocal(p core.Pt) core.Pt {
 func (a *App) resetLayer() {
 	a.Sel = a.Sel.Intersect(core.Rect{0, 0, a.Screen.W, a.Screen.H})
 	a.Layer = core.NewImage(a.Sel.W, a.Sel.H)
+	a.Tone = core.NewImage(a.Sel.W, a.Sel.H)
 	a.mask = core.NewMask(a.Sel.W, a.Sel.H)
 	a.Src = a.Screen.SubImage(a.Sel)
 	a.Items = nil
@@ -619,7 +641,11 @@ func (a *App) rebuild() {
 	if a.Layer == nil || a.Layer.W != a.Sel.W || a.Layer.H != a.Sel.H {
 		a.Layer = core.NewImage(a.Sel.W, a.Sel.H)
 	}
+	if a.Tone == nil || a.Tone.W != a.Sel.W || a.Tone.H != a.Sel.H {
+		a.Tone = core.NewImage(a.Sel.W, a.Sel.H)
+	}
 	a.Layer.Clear()
+	a.Tone.Clear()
 	a.layerEmpty = len(a.Items) == 0
 	if a.Src == nil || a.Src.W != a.Sel.W || a.Src.H != a.Sel.H {
 		a.Src = a.Screen.SubImage(a.Sel)
@@ -629,50 +655,109 @@ func (a *App) rebuild() {
 	a.InvalidateAll()
 }
 
-// replayItems 按原顺序把 Items 画回图层。
-// 重放液化 Item 时先克隆一份"液化前"的图层，画完再把此前所有网点的覆盖区恢复回来：
-// 网点是半调网屏，只能按几何重算，绝不能被像素级操作吃掉（否则调密度就救不回来了）。
+// replayItems 按原顺序把 Items 画回图层：其余图元进标注层，
+// 网点单独进网点层（并在最后整层重算，这样液化记录的几何映射能一次生效）。
 func (a *App) replayItems(clip core.Rect) {
 	for i := range a.Items {
 		it := &a.Items[i]
+		if it.Tool == core.ToolTone {
+			continue
+		}
 		if !clip.Empty() && core.ItemBounds(it, a.TextR).Intersect(clip).Empty() {
 			continue
 		}
-		if it.Tool == core.ToolLiquify {
-			mask := toneMaskOf(a.Items[:i], a.Layer.W, a.Layer.H)
-			if len(mask) > 0 {
-				snap := a.Layer.Clone()
-				core.LiquifyReplayMasked(a.Layer, it, mask)
-				core.RestoreMasked(a.Layer, snap, mask, it.Box)
-				continue
-			}
-		}
 		core.RenderItem(it, a.Layer, a.Src, a.TextR)
 	}
+	a.renderToneLayer(nil)
 }
 
-// toneMaskOf 把 items 里所有网点的覆盖区描成一张 mask；没有网点时返回 nil。
-func toneMaskOf(items []core.Item, w, h int) []uint8 {
-	if w <= 0 || h <= 0 {
-		return nil
-	}
-	hasTone := false
-	for i := range items {
-		if items[i].Tool == core.ToolTone {
-			hasTone = true
-			break
+// toneWarpMap 汇总所有液化记录：网点编号 → 映射后的几何（后画的液化自动覆盖先画的）。
+func (a *App) toneWarpMap() map[uint64][]core.Pt {
+	var m map[uint64][]core.Pt
+	for i := range a.Items {
+		it := &a.Items[i]
+		if it.Tool != core.ToolLiquify || len(it.ToneWarp) == 0 {
+			continue
+		}
+		if m == nil {
+			m = make(map[uint64][]core.Pt)
+		}
+		for _, w := range it.ToneWarp {
+			m[w.Seq] = w.Points
 		}
 	}
-	if !hasTone {
+	return m
+}
+
+// renderToneLayer 整层重算网点；live 非空时再叠一层"正在拖动"的位移场做预览。
+// 返回网点层这次的总包围盒（供失效用）。网点永远按几何重画，所以无损。
+func (a *App) renderToneLayer(live *core.LiquifyField) core.Rect {
+	if a.Tone == nil || !a.Tone.Valid() {
+		return core.Rect{}
+	}
+	warp := a.toneWarpMap()
+	a.Tone.Clear()
+	var box core.Rect
+	for i := range a.Items {
+		it := &a.Items[i]
+		if it.Tool != core.ToolTone || len(it.Points) == 0 {
+			continue
+		}
+		pts := it.Points
+		if mapped, ok := warp[it.Seq]; ok && len(mapped) == len(it.Points) {
+			pts = mapped
+		}
+		if live != nil {
+			mapped := make([]core.Pt, len(pts))
+			for k := range pts {
+				mapped[k] = live.MapPoint(pts[k])
+			}
+			pts = mapped
+		}
+		copyIt := *it
+		copyIt.Points = pts
+		core.RenderItem(&copyIt, a.Tone, a.Src, a.TextR)
+		it.Box = copyIt.Box
+		box = unionBox(box, copyIt.Box)
+	}
+	return box
+}
+
+// toneUnionBox 返回当前所有网点 Item 的包围盒并集。
+func (a *App) toneUnionBox() core.Rect {
+	var box core.Rect
+	for i := range a.Items {
+		if a.Items[i].Tool != core.ToolTone {
+			continue
+		}
+		box = unionBox(box, a.Items[i].Box)
+	}
+	return box
+}
+
+// captureToneWarp 把当前液化位移场记到每颗已有网点的几何上。
+func (a *App) captureToneWarp() []core.ToneWarpEntry {
+	if a.liquifyField == nil || a.Tone == nil {
 		return nil
 	}
-	mask := make([]uint8, w*h)
-	for i := range items {
-		if items[i].Tool == core.ToolTone {
-			core.ToneCoverMask(&items[i], mask, w, h)
+	warp := a.toneWarpMap()
+	var out []core.ToneWarpEntry
+	for i := range a.Items {
+		it := &a.Items[i]
+		if it.Tool != core.ToolTone || len(it.Points) == 0 {
+			continue
 		}
+		base := it.Points
+		if mapped, ok := warp[it.Seq]; ok && len(mapped) == len(it.Points) {
+			base = mapped
+		}
+		pts := make([]core.Pt, len(base))
+		for k := range base {
+			pts[k] = a.liquifyField.MapPoint(base[k])
+		}
+		out = append(out, core.ToneWarpEntry{Seq: it.Seq, Points: pts})
 	}
-	return mask
+	return out
 }
 
 func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
@@ -686,6 +771,9 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 	case core.ToolSelect:
 		a.curItem = &core.Item{Tool: core.ToolSelect, Start: loc, End: loc}
 		a.preDrag = a.Layer.Clone()
+		if a.Tone != nil {
+			a.preTone = a.Tone.Clone()
+		}
 		a.dragBox = core.Rect{}
 	case core.ToolNumber:
 		item := core.Item{
@@ -787,11 +875,7 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		// picSSS 的液化以"液化开始时的画面"为源，跨整次拖动累积一张位移场
 		a.liquifySnap = a.Layer.Clone()
 		a.liquifyField = core.NewLiquifyField(a.Layer.W, a.Layer.H)
-		// 网点覆盖区先记下来：每一步液化后都要把它从快照恢复，网点不能被液化。
-		a.toneMask = a.buildToneMask()
-		if len(a.toneMask) > 0 {
-			a.liquifyField.SetBlock(a.toneMask)
-		}
+		a.toneBox = a.toneUnionBox()
 	case core.ToolTone:
 		// 网点走和画笔同一条链路：稳定器出压力 → 同一个 SizeForPressure 换笔径。
 		// 旧实现直接拿 a.Width（画笔直径）落段，工具条的「直径」只作用于第一个点，
@@ -803,7 +887,7 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			a.toneLast = nodes[0].P
 			a.toneLastW = a.toneWidth(nodes[0].Pressure)
 		}
-		box := core.ToneApplySegment(a.Layer, a.toneLast, a.toneLast, a.toneLastW/2, a.toneLastW/2, a.toneProfile(), a.Color)
+		box := core.ToneApplySegment(a.Tone, a.toneLast, a.toneLast, a.toneLastW/2, a.toneLastW/2, a.toneProfile(), a.Color)
 		a.curItem = &core.Item{
 			Tool:        core.ToolTone,
 			Start:       a.toneLast,
@@ -876,14 +960,6 @@ func (a *App) appendStrokePoint(loc core.Pt, width float64) {
 	a.curItem.Widths = append(a.curItem.Widths, width)
 }
 
-// buildToneMask 描出当前所有网点的覆盖区，供液化时冻结。
-func (a *App) buildToneMask() []uint8 {
-	if a.Layer == nil || !a.Layer.Valid() {
-		return nil
-	}
-	return toneMaskOf(a.Items, a.Layer.W, a.Layer.H)
-}
-
 // updateLiquify 处理液化拖动：对齐 picSSS，位移场累积、快照采样。
 func (a *App) updateLiquify(p core.Pt) {
 	if a.curItem == nil || a.Layer == nil || a.liquifySnap == nil || a.liquifyField == nil || len(a.curItem.Points) == 0 {
@@ -921,15 +997,18 @@ func (a *App) updateLiquify(p core.Pt) {
 		cx := prev.X + stepX*float64(i)
 		cy := prev.Y + stepY*float64(i)
 		box := a.liquifyField.Step(a.liquifySnap, a.Layer, cx, cy, radius, 0, stepX, stepY, still, mode)
-		// 网点区域从液化前的快照恢复：网点是不可被液化的半调网屏，
-		// 冻住这块之后，调密度/角度还能按几何重算（无损）。
-		if len(a.toneMask) > 0 {
-			core.RestoreMasked(a.Layer, a.liquifySnap, a.toneMask, box)
-		}
 		if !box.Empty() {
 			a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 			a.dragBox = unionBox(a.dragBox, box)
 			a.curItem.Box = a.dragBox
+		}
+		// 网点跟着位移场走：只改几何、按网屏重画，所以液化中的网点仍然是无损的。
+		if a.Tone != nil && a.Tone.Valid() {
+			oldTone := a.toneBox
+			a.toneBox = a.renderToneLayer(a.liquifyField)
+			if u := unionBox(oldTone, a.toneBox); !u.Empty() {
+				a.Invalidate(u.Add(a.Sel.X, a.Sel.Y, 0, 0))
+			}
 		}
 	}
 	a.curItem.Points = append(a.curItem.Points, loc)
@@ -983,7 +1062,7 @@ func (a *App) updateTone(p core.Pt, pressure float64) {
 		if n.P.Dist(a.toneLast) < 0.4 && absF(w-a.toneLastW) < 0.01 {
 			continue
 		}
-		box := core.ToneApplySegment(a.Layer, a.toneLast, n.P, a.toneLastW/2, w/2, prof, a.Color)
+		box := core.ToneApplySegment(a.Tone, a.toneLast, n.P, a.toneLastW/2, w/2, prof, a.Color)
 		if !box.Empty() {
 			a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 			a.dragBox = unionBox(a.dragBox, box)
@@ -1078,7 +1157,8 @@ func (a *App) retoneToneItems(pattern int) {
 	if !changed || affected.Empty() {
 		return
 	}
-	a.repaintItemsInRect(affected)
+	// 网点在独立层里：只重算网点层，标注层（画笔）一个像素都不动。
+	a.repaintToneItems(affected)
 }
 
 // repaintItemsInRect 清掉一块区域后按原顺序重放与之相交的 Item。
@@ -1119,6 +1199,19 @@ func (a *App) repaintItemsInRect(r core.Rect) {
 	a.Invalidate(r.Add(a.Sel.X, a.Sel.Y, 0, 0))
 }
 
+// repaintToneItems 只重算网点层：改网点参数时不该碰标注层，
+// 否则画笔会被"重放"，笔迹质感跟实时画的对不上。
+// 网点层要整层重算——液化过之后每颗网点的几何都记录在液化 Item 里。
+func (a *App) repaintToneItems(r core.Rect) {
+	if a.Tone == nil || !a.Tone.Valid() {
+		return
+	}
+	oldBox := a.toneUnionBox()
+	newBox := a.renderToneLayer(nil)
+	a.toneBox = newBox
+	a.Invalidate(unionBox(oldBox, newBox).Add(a.Sel.X, a.Sel.Y, 0, 0))
+}
+
 func (a *App) canReplayToneRect(r core.Rect) bool {
 	for i := range a.Items {
 		switch a.Items[i].Tool {
@@ -1147,6 +1240,10 @@ func (a *App) updateDragItem(p core.Pt) {
 			dy := int(loc.Y - a.curItem.Start.Y)
 			a.Layer.Clear()
 			a.Layer.CopyFrom(a.preDrag, a.Layer.Bounds(), dx, dy)
+			if a.preTone != nil && a.Tone != nil {
+				a.Tone.Clear()
+				a.Tone.CopyFrom(a.preTone, a.Tone.Bounds(), dx, dy)
+			}
 		}
 		a.InvalidateAll()
 	default:
@@ -1198,6 +1295,9 @@ func (a *App) ClearAnnotation() {
 	a.curItem = nil
 	if a.Layer != nil {
 		a.Layer = core.NewImage(a.Layer.W, a.Layer.H)
+	}
+	if a.Tone != nil {
+		a.Tone = core.NewImage(a.Tone.W, a.Tone.H)
 	}
 	a.layerEmpty = true
 	a.Invalidate(a.Sel)
@@ -1380,7 +1480,7 @@ func scrubStartValue(key ui.ParamKey, st ui.ViewState) float64 {
 func scrubStep(key ui.ParamKey) float64 {
 	switch key {
 	case ui.ParamWidth, ui.ParamToneDiameter:
-		return 0.1
+		return 1
 	case ui.ParamToneScale:
 		return 0.05
 	case ui.ParamToneDensity:
@@ -1395,7 +1495,7 @@ func scrubStep(key ui.ParamKey) float64 {
 func scrubClamp(key ui.ParamKey, v float64) float64 {
 	switch key {
 	case ui.ParamWidth, ui.ParamToneDiameter:
-		return clampF(v, 0.1, 64)
+		return math.Round(clampF(v, 1, 500))
 	case ui.ParamToneScale:
 		return clampF(v, 0.1, 8)
 	case ui.ParamToneDensity:
@@ -1403,7 +1503,7 @@ func scrubClamp(key ui.ParamKey, v float64) float64 {
 	case ui.ParamBucketTolerance:
 		return clampF(v, 0, 10)
 	case ui.ParamLiquifyDiameter:
-		return clampF(v, 8, 2000)
+		return math.Round(clampF(v, 1, 500))
 	}
 	return v
 }
@@ -1412,9 +1512,9 @@ func scrubClamp(key ui.ParamKey, v float64) float64 {
 func (a *App) applyScrub(key ui.ParamKey, v float64) {
 	switch key {
 	case ui.ParamWidth:
-		a.Width = v
+		a.Width = math.Round(clampF(v, 1, 500))
 	case ui.ParamToneDiameter:
-		a.ToneDiameter = v
+		a.ToneDiameter = math.Round(clampF(v, 1, 500))
 	case ui.ParamToneScale:
 		a.applyToneProfileValue(ui.ParamToneScale, v)
 	case ui.ParamToneDensity:
@@ -1424,21 +1524,21 @@ func (a *App) applyScrub(key ui.ParamKey, v float64) {
 	case ui.ParamBucketTolerance:
 		a.BucketTolerance = v / 100
 	case ui.ParamLiquifyDiameter:
-		a.LiquifyDiameter = v
+		a.LiquifyDiameter = math.Round(clampF(v, 1, 500))
 	default:
 		return
 	}
 	a.toolbarChanged()
 }
 
-// widthFromX 把滑块横向位置映射到 1..64 px（对齐 picSSS 的直径范围）。
+// widthFromX 把滑块横向位置映射到 1..500 px（整数，笔径不再有小数）。
 func (a *App) widthFromX(rowX, rowW float64) float64 {
 	if rowW <= 0 {
 		return a.Width
 	}
 	frac := (a.Cursor.X - rowX - 10*a.Scale()) / (rowW - 20*a.Scale())
 	frac = clampF(frac, 0, 1)
-	return 1 + frac*63
+	return math.Round(1 + frac*499)
 }
 
 // opacityFromX 把滑块位置映射到 5%..100%。
@@ -1489,9 +1589,9 @@ func (a *App) KeyTool(b byte) bool {
 func (a *App) KeyWidth(delta float64) {
 	// [ ] 跟着当前工具有效尺寸走：网点自己有一份直径，不能只改画笔宽度
 	if a.Tool == core.ToolTone {
-		a.ToneDiameter = clampF(a.ToneDiameter+delta, 1, 64)
+		a.ToneDiameter = math.Round(clampF(a.ToneDiameter+delta, 1, 500))
 	} else {
-		a.Width = clampF(a.Width+delta, 1, 60)
+		a.Width = math.Round(clampF(a.Width+delta, 1, 500))
 	}
 	a.saveWidth()
 	a.UpdateToolbar()
@@ -1561,6 +1661,37 @@ func (a *App) Export() *image.RGBA {
 				((bb+1+(bb>>8))>>8)<<16 |
 				((gg+1+(gg>>8))>>8)<<8 |
 				((rr + 1 + (rr >> 8)) >> 8)
+		}
+	}
+	// 网点层最后叠：和界面合成同一条路径，导出的图才和屏幕上看到的一致。
+	tone := a.Tone
+	if tone != nil && tone.Valid() && tone.W == w && tone.H == h {
+		tPix := unsafe.Slice((*uint32)(unsafe.Pointer(&tone.Pix[0])), w*h)
+		for y := y0; y < y1; y++ {
+			drow := dst[y*w+x0 : y*w+x1]
+			trow := tPix[y*w+x0 : y*w+x1]
+			for i, sp := range trow {
+				sa := sp >> 24
+				if sa == 0 {
+					continue
+				}
+				dp := drow[i]
+				inv := 255 - sa
+				// 网点层是预乘色：out = src + dst*(1-a)；目标像素是 image.RGBA 小端 A,B,G,R
+				rr := uint32(sp>>16&0xFF) + (uint32(dp&0xFF)*inv+127)/255
+				gg := uint32(sp>>8&0xFF) + (uint32((dp>>8)&0xFF)*inv+127)/255
+				bb := uint32(sp&0xFF) + (uint32((dp>>16)&0xFF)*inv+127)/255
+				if rr > 255 {
+					rr = 255
+				}
+				if gg > 255 {
+					gg = 255
+				}
+				if bb > 255 {
+					bb = 255
+				}
+				drow[i] = 0xFF000000 | bb<<16 | gg<<8 | rr
+			}
 		}
 	}
 	return out
@@ -1961,6 +2092,52 @@ func (a *App) composeLayer(s core.Rect, sel core.Rect) {
 			rr := (uint32(sp>>16&0xFF)*sa + uint32(dp>>16&0xFF)*inv) / 255
 			gg := (uint32(sp>>8&0xFF)*sa + uint32(dp>>8&0xFF)*inv) / 255
 			bb := (uint32(sp&0xFF)*sa + uint32(dp&0xFF)*inv) / 255
+			out.Pix[i] = 0xFF000000 | rr<<16 | gg<<8 | bb
+		}
+	}
+	// 网点层永远叠在标注层之上：网点是独立的网屏层，液化碰不到它，调参数也只重算它。
+	a.composeToneLayer(s, sel)
+}
+
+// composeToneLayer 把网点层合成到输出上。
+// 网点层的颜色是预乘的（A=255k、RGB=ink*k），所以按预乘 over 合成：
+// out = src + dst*(1-a)，和当初网点直接画在标注层上的观感完全一致。
+func (a *App) composeToneLayer(s core.Rect, sel core.Rect) {
+	t := a.Tone
+	if t == nil || !t.Valid() || t.W != sel.W || t.H != sel.H {
+		return
+	}
+	out := a.Out
+	ox := s.X - sel.X
+	oy := s.Y - sel.Y
+	for y := 0; y < s.H; y++ {
+		ly := oy + y
+		if ly < 0 || ly >= t.H {
+			continue
+		}
+		src := ly*t.W + ox
+		dstRow := (s.Y+y)*out.W + s.X
+		for x := 0; x < s.W; x++ {
+			sp := t.Pix[src+x]
+			sa := sp >> 24
+			if sa == 0 {
+				continue
+			}
+			i := dstRow + x
+			dp := out.Pix[i]
+			inv := 255 - sa
+			rr := uint32(sp>>16&0xFF) + (uint32(dp>>16&0xFF)*inv+127)/255
+			gg := uint32(sp>>8&0xFF) + (uint32(dp>>8&0xFF)*inv+127)/255
+			bb := uint32(sp&0xFF) + (uint32(dp&0xFF)*inv+127)/255
+			if rr > 255 {
+				rr = 255
+			}
+			if gg > 255 {
+				gg = 255
+			}
+			if bb > 255 {
+				bb = 255
+			}
 			out.Pix[i] = 0xFF000000 | rr<<16 | gg<<8 | bb
 		}
 	}

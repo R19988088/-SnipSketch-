@@ -1,5 +1,7 @@
 package core
 
+import "math"
+
 // 标注模型与渲染。坐标统一使用"标注层坐标"，即相对选区左上角。
 
 type Tool int
@@ -188,6 +190,18 @@ type Item struct {
 	BucketSet bool
 	// Block 是马赛克块边长（px）；<=0 时退回到 Width。
 	Block int
+
+	// Seq 是网点 Item 的稳定编号（撤销/擦除后下标会变，编号不会）。
+	Seq uint64
+	// ToneWarp 记录这支液化把哪些网点推到了哪里：网点是独立层、按几何重算，
+	// 所以"液化网点"改的是几何而不是采样像素——推完仍然是一张网屏，调密度还能无损重算。
+	ToneWarp []ToneWarpEntry
+}
+
+// ToneWarpEntry 是一支液化对某个网点 Item 的几何映射（按 Seq 定位，不受下标变化影响）。
+type ToneWarpEntry struct {
+	Seq    uint64
+	Points []Pt
 }
 
 // Alpha 返回 Item 的合成 alpha：未设置 Opacity（0）时按不透明处理。
@@ -208,6 +222,14 @@ func (it *Item) Translate(dx, dy float64) {
 	for i := range it.Points {
 		it.Points[i] = it.Points[i].Add(Pt{dx, dy})
 	}
+	// 液化的几何映射是绝对坐标，移动工具平移标注时网点要跟着走，
+	// 否则网点会在下一次重算时弹回原位。
+	for i := range it.ToneWarp {
+		for j := range it.ToneWarp[i].Points {
+			it.ToneWarp[i].Points[j] = it.ToneWarp[i].Points[j].Add(Pt{dx, dy})
+		}
+	}
+	it.Box = it.Box.Add(int(math.Round(dx)), int(math.Round(dy)), 0, 0)
 }
 
 // TextRenderer 由平台层提供（Windows 用 GDI 渲染，保证中文与系统字体一致）。
@@ -336,7 +358,7 @@ func normalizeRect(a, b Pt) Rect {
 func rectFrom(a, b Pt) FRect {
 	x0 := minF(a.X, b.X)
 	y0 := minF(a.Y, b.Y)
-	return FRect{x0, y0, abs(a.X-b.X), abs(a.Y-b.Y)}
+	return FRect{x0, y0, abs(a.X - b.X), abs(a.Y - b.Y)}
 }
 
 func toFRect(r FRect) FRect { return r }

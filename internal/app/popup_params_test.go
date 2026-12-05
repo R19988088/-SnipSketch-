@@ -51,8 +51,8 @@ func TestScrubWidthDrag(t *testing.T) {
 	}
 	a.PointerMove(core.Pt{X: mid.X + 40, Y: mid.Y}, 1, true)
 	a.PointerUp(core.Pt{X: mid.X + 40, Y: mid.Y}, 1, true)
-	if got := a.Width - start; got < 0.9 || got > 1.1 {
-		t.Fatalf("右拖 40px 直径应 +1.0，实际 %+.2f", got)
+	if got := a.Width - start; got < 9.9 || got > 10.1 {
+		t.Fatalf("右拖 40px 直径应 +10（整数步长），实际 %+.2f", got)
 	}
 }
 
@@ -67,8 +67,8 @@ func TestScrubToneDiameterAndScale(t *testing.T) {
 	a.PointerDown(mid, 1, true)
 	a.PointerMove(core.Pt{X: mid.X + 40, Y: mid.Y}, 1, true)
 	a.PointerUp(core.Pt{X: mid.X + 40, Y: mid.Y}, 1, true)
-	if a.ToneDiameter < 24.9 || a.ToneDiameter > 25.1 {
-		t.Fatalf("网点尺寸 +=1.0 期望 25.0，实际 %.2f", a.ToneDiameter)
+	if a.ToneDiameter < 33.9 || a.ToneDiameter > 34.1 {
+		t.Fatalf("网点尺寸 +10 期望 34，实际 %.2f", a.ToneDiameter)
 	}
 
 	r = scrubRect(a, ui.ParamToneScale)

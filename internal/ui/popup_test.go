@@ -33,8 +33,8 @@ func TestToolbarInlineScrub(t *testing.T) {
 	if !haveD || !haveS {
 		t.Fatalf("网点内联数值缺失：尺寸=%v 比例=%v", haveD, haveS)
 	}
-	if v := scrubValueText(ParamToneDiameter, tone); v != "24.0" {
-		t.Fatalf("尺寸显示 %q，期望 24.0", v)
+	if v := scrubValueText(ParamToneDiameter, tone); v != "24" {
+		t.Fatalf("尺寸显示 %q，期望 24", v)
 	}
 	if v := scrubValueText(ParamToneScale, tone); v != "1.00" {
 		t.Fatalf("比例显示 %q，期望 1.00", v)
@@ -59,8 +59,8 @@ func TestToolbarInlineScrub(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("画笔内联数值 %d 段，期望 1", n)
 	}
-	if v := scrubValueText(ParamWidth, pen); v != "30.0" {
-		t.Fatalf("画笔尺寸显示 %q，期望 30.0", v)
+	if v := scrubValueText(ParamWidth, pen); v != "30" {
+		t.Fatalf("画笔尺寸显示 %q，期望 30", v)
 	}
 }
 

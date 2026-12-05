@@ -31,10 +31,10 @@ func TestToneDensityCanBeAdjustedAfterDrawing(t *testing.T) {
 	if len(a.Items) != 1 || a.Items[0].Tool != core.ToolTone {
 		t.Fatalf("网点没有落笔: %+v", a.Items)
 	}
-	beforePixels := countOpaque(a.Layer)
+	beforePixels := countOpaque(a.Tone)
 	beforePoints := append([]core.Pt(nil), a.Items[0].Points...)
 	if beforePixels == 0 {
-		t.Fatal("网点没有写入图层")
+		t.Fatal("网点没有写入网点层")
 	}
 
 	a.applyToneProfileValue(ui.ParamToneDensity, 90)
@@ -52,7 +52,7 @@ func TestToneDensityCanBeAdjustedAfterDrawing(t *testing.T) {
 			t.Fatal("调密度改动了笔迹点")
 		}
 	}
-	afterPixels := countOpaque(a.Layer)
+	afterPixels := countOpaque(a.Tone)
 	if afterPixels <= beforePixels {
 		t.Fatalf("密度提高后墨量没有增加: before=%d after=%d", beforePixels, afterPixels)
 	}

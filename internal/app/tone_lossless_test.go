@@ -75,9 +75,15 @@ func TestToneAdjustKeepsBrushStrokes(t *testing.T) {
 		t.Fatalf("应有笔 + 网点两个 Item，实际 %d", len(a.Items))
 	}
 
+	preLayer := a.Layer.Clone()
 	a.applyToneProfileValue(ui.ParamToneDensity, 90)
 	after := countRedPixels(a.Layer, brushBox)
 	if after < before*8/10 {
 		t.Fatalf("改密度后笔迹被清掉了: before=%d after=%d", before, after)
+	}
+	// 更强的一条：调网点参数时标注层一个像素都不许变。
+	// 旧实现会整层重放，画笔被重新"画"一遍，笔迹会突然多出一层颗粒。
+	if d := countDiffPixels(a.Layer, preLayer, brushBox); d > 0 {
+		t.Fatalf("调密度把笔迹重画了 %d 个像素（颗粒来源）", d)
 	}
 }

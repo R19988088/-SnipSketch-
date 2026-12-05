@@ -291,9 +291,9 @@ func paramBlock(tool core.Tool, s float64) ([]scrubSpec, int) {
 func scrubValueText(key ParamKey, st ViewState) string {
 	switch key {
 	case ParamWidth:
-		return f1(st.Width)
+		return itoa(int(st.Width + 0.5))
 	case ParamToneDiameter:
-		return f1(st.ToneDiameter)
+		return itoa(int(st.ToneDiameter + 0.5))
 	case ParamToneScale:
 		return f2(st.ToneScale)
 	case ParamToneDensity:
@@ -453,7 +453,7 @@ func ParamRows(st ViewState) []ParamRow {
 func popupRows(kind int, st ViewState) []ParamRow {
 	switch kind {
 	case PopupWidth:
-		return []ParamRow{{Label: "直径", Value: st.Width, Min: 1, Max: 64, Format: formatPx, Key: ParamWidth}}
+		return []ParamRow{{Label: "直径", Value: st.Width, Min: 1, Max: 500, Format: formatPx, Key: ParamWidth}}
 	case PopupOpacity:
 		return []ParamRow{{Label: "不透明度", Value: st.Opacity, Min: 0.05, Max: 1, Format: formatPct, Key: ParamOpacity}}
 	case PopupParams:

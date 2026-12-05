@@ -11,19 +11,19 @@ import (
 
 // 用指针区分"字段缺失"和"记录值为 0"，否则 0 会被当成有效值覆盖默认（比如网点角度 0° 与默认 45°）。
 type userSettings struct {
-	Width         float64  `json:"width"`
-	Opacity       float64  `json:"opacity"`
-	ToneScale     float64  `json:"toneScale"`
-	ToneDiameter  *float64 `json:"toneDiameter,omitempty"`
+	Width           float64  `json:"width"`
+	Opacity         float64  `json:"opacity"`
+	ToneScale       float64  `json:"toneScale"`
+	ToneDiameter    *float64 `json:"toneDiameter,omitempty"`
 	LiquifyDiameter *float64 `json:"liquifyDiameter,omitempty"`
 	LiquifyMode     *float64 `json:"liquifyMode,omitempty"`
-	LiqHardness   *float64 `json:"liqHardness,omitempty"`
-	LiqStrength   *float64 `json:"liqStrength,omitempty"`
-	ToneDensity   *float64 `json:"toneDensity,omitempty"`
-	ToneAngle     *float64 `json:"toneAngle,omitempty"`
-	BucketTol     *float64 `json:"bucketTolerance,omitempty"`
-	MosaicBlock   *float64 `json:"mosaicBlock,omitempty"`
-	TonePattern   *float64 `json:"tonePattern,omitempty"`
+	LiqHardness     *float64 `json:"liqHardness,omitempty"`
+	LiqStrength     *float64 `json:"liqStrength,omitempty"`
+	ToneDensity     *float64 `json:"toneDensity,omitempty"`
+	ToneAngle       *float64 `json:"toneAngle,omitempty"`
+	BucketTol       *float64 `json:"bucketTolerance,omitempty"`
+	MosaicBlock     *float64 `json:"mosaicBlock,omitempty"`
+	TonePattern     *float64 `json:"tonePattern,omitempty"`
 }
 
 const (
@@ -58,7 +58,7 @@ func loadSettings() userSettings {
 
 // defaultWidth 给新建的 App 选初始笔宽：有记忆用记忆，没有用 4px。
 func defaultWidth() float64 {
-	if w := loadSettings().Width; w >= 1 && w <= 200 {
+	if w := loadSettings().Width; w >= 1 && w <= 500 {
 		return w
 	}
 	return defaultBrushWidth
@@ -87,7 +87,7 @@ func defaultToneScale() float64 {
 
 // defaultToneDiameter 恢复网点笔径，picSSS 默认 24px。
 func defaultToneDiameter() float64 {
-	if v := loadSettings().ToneDiameter; v != nil && *v >= 0.1 && *v <= 512 {
+	if v := loadSettings().ToneDiameter; v != nil && *v >= 1 && *v <= 500 {
 		return *v
 	}
 	return 24
@@ -95,7 +95,7 @@ func defaultToneDiameter() float64 {
 
 // defaultLiquifyDiameter 恢复液化笔径，picSSS 默认 120px。
 func defaultLiquifyDiameter() float64 {
-	if v := loadSettings().LiquifyDiameter; v != nil && *v >= 8 && *v <= 2000 {
+	if v := loadSettings().LiquifyDiameter; v != nil && *v >= 1 && *v <= 500 {
 		return *v
 	}
 	return 120
@@ -174,19 +174,19 @@ func (a *App) saveSettings() {
 	liquifyDiameter := a.LiquifyDiameter
 	liquifyMode := float64(a.LiquifyMode)
 	body, err := json.Marshal(userSettings{
-		Width:       a.Width,
-		Opacity:     a.Opacity,
-		ToneScale:   a.ToneScale,
-		ToneDiameter: &toneDiameter,
+		Width:           a.Width,
+		Opacity:         a.Opacity,
+		ToneScale:       a.ToneScale,
+		ToneDiameter:    &toneDiameter,
 		LiquifyDiameter: &liquifyDiameter,
 		LiquifyMode:     &liquifyMode,
-		LiqHardness: &hard,
-		LiqStrength: &strength,
-		ToneDensity: &density,
-		ToneAngle:   &angle,
-		BucketTol:   &bucket,
-		MosaicBlock: &mosaic,
-		TonePattern: &pattern,
+		LiqHardness:     &hard,
+		LiqStrength:     &strength,
+		ToneDensity:     &density,
+		ToneAngle:       &angle,
+		BucketTol:       &bucket,
+		MosaicBlock:     &mosaic,
+		TonePattern:     &pattern,
 	})
 	if err != nil {
 		return
