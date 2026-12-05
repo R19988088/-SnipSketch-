@@ -910,6 +910,11 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 		// 少数 Wacom 驱动在 Ink 关闭时把笔报成 PT_MOUSE；WinTab 有带压按下包
 		// 就把它认回笔，否则走鼠标分支会把整笔压成 100%。
 		isPen = true
+		if w.strokeOn {
+			// 已经开笔后才认出是笔：从这一帧起整笔都按笔走，抬笔也不会被
+			// 鼠标分支压成满压。
+			w.penStrokeActive = true
+		}
 	}
 	if message == wmPointerDown {
 		w.penStrokeActive = isPen
