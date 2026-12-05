@@ -105,6 +105,9 @@ type App struct {
 	// 液化期间的快照与位移场：一次拖动一套，收笔即释放。
 	liquifySnap  *core.Image
 	liquifyField *core.LiquifyField
+	// toneMask 标记本次液化开始前所有网点的覆盖区；每一步液化后都要把这块恢复，
+	// 否则网点会被像素级推开——网点必须始终能按几何重算（调密度/角度不丢笔迹）。
+	toneMask []uint8
 	// popupBox 记录上次画出的滑块面板区域，收起/移动时用来涂回背景。
 	popupBox core.Rect
 
@@ -546,6 +549,7 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 			a.dragBox = core.Rect{}
 			a.liquifySnap = nil
 			a.liquifyField = nil
+			a.toneMask = nil
 			return
 		}
 		if a.curItem.Tool == core.ToolSelect {
@@ -620,11 +624,55 @@ func (a *App) rebuild() {
 	if a.Src == nil || a.Src.W != a.Sel.W || a.Src.H != a.Sel.H {
 		a.Src = a.Screen.SubImage(a.Sel)
 	}
-	for i := range a.Items {
-		core.RenderItem(&a.Items[i], a.Layer, a.Src, a.TextR)
-	}
+	a.replayItems(core.Rect{})
 	a.dragBox = core.Rect{}
 	a.InvalidateAll()
+}
+
+// replayItems 按原顺序把 Items 画回图层。
+// 重放液化 Item 时先克隆一份"液化前"的图层，画完再把此前所有网点的覆盖区恢复回来：
+// 网点是半调网屏，只能按几何重算，绝不能被像素级操作吃掉（否则调密度就救不回来了）。
+func (a *App) replayItems(clip core.Rect) {
+	for i := range a.Items {
+		it := &a.Items[i]
+		if !clip.Empty() && core.ItemBounds(it, a.TextR).Intersect(clip).Empty() {
+			continue
+		}
+		if it.Tool == core.ToolLiquify {
+			mask := toneMaskOf(a.Items[:i], a.Layer.W, a.Layer.H)
+			if len(mask) > 0 {
+				snap := a.Layer.Clone()
+				core.LiquifyReplayMasked(a.Layer, it, mask)
+				core.RestoreMasked(a.Layer, snap, mask, it.Box)
+				continue
+			}
+		}
+		core.RenderItem(it, a.Layer, a.Src, a.TextR)
+	}
+}
+
+// toneMaskOf 把 items 里所有网点的覆盖区描成一张 mask；没有网点时返回 nil。
+func toneMaskOf(items []core.Item, w, h int) []uint8 {
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	hasTone := false
+	for i := range items {
+		if items[i].Tool == core.ToolTone {
+			hasTone = true
+			break
+		}
+	}
+	if !hasTone {
+		return nil
+	}
+	mask := make([]uint8, w*h)
+	for i := range items {
+		if items[i].Tool == core.ToolTone {
+			core.ToneCoverMask(&items[i], mask, w, h)
+		}
+	}
+	return mask
 }
 
 func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
@@ -739,6 +787,11 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		// picSSS 的液化以"液化开始时的画面"为源，跨整次拖动累积一张位移场
 		a.liquifySnap = a.Layer.Clone()
 		a.liquifyField = core.NewLiquifyField(a.Layer.W, a.Layer.H)
+		// 网点覆盖区先记下来：每一步液化后都要把它从快照恢复，网点不能被液化。
+		a.toneMask = a.buildToneMask()
+		if len(a.toneMask) > 0 {
+			a.liquifyField.SetBlock(a.toneMask)
+		}
 	case core.ToolTone:
 		// 网点走和画笔同一条链路：稳定器出压力 → 同一个 SizeForPressure 换笔径。
 		// 旧实现直接拿 a.Width（画笔直径）落段，工具条的「直径」只作用于第一个点，
@@ -823,6 +876,14 @@ func (a *App) appendStrokePoint(loc core.Pt, width float64) {
 	a.curItem.Widths = append(a.curItem.Widths, width)
 }
 
+// buildToneMask 描出当前所有网点的覆盖区，供液化时冻结。
+func (a *App) buildToneMask() []uint8 {
+	if a.Layer == nil || !a.Layer.Valid() {
+		return nil
+	}
+	return toneMaskOf(a.Items, a.Layer.W, a.Layer.H)
+}
+
 // updateLiquify 处理液化拖动：对齐 picSSS，位移场累积、快照采样。
 func (a *App) updateLiquify(p core.Pt) {
 	if a.curItem == nil || a.Layer == nil || a.liquifySnap == nil || a.liquifyField == nil || len(a.curItem.Points) == 0 {
@@ -860,6 +921,11 @@ func (a *App) updateLiquify(p core.Pt) {
 		cx := prev.X + stepX*float64(i)
 		cy := prev.Y + stepY*float64(i)
 		box := a.liquifyField.Step(a.liquifySnap, a.Layer, cx, cy, radius, 0, stepX, stepY, still, mode)
+		// 网点区域从液化前的快照恢复：网点是不可被液化的半调网屏，
+		// 冻住这块之后，调密度/角度还能按几何重算（无损）。
+		if len(a.toneMask) > 0 {
+			core.RestoreMasked(a.Layer, a.liquifySnap, a.toneMask, box)
+		}
 		if !box.Empty() {
 			a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 			a.dragBox = unionBox(a.dragBox, box)
@@ -1030,14 +1096,25 @@ func (a *App) repaintItemsInRect(r core.Rect) {
 		a.rebuild()
 		return
 	}
-	a.Layer.ClearRect(r)
-	for i := range a.Items {
-		b := core.ItemBounds(&a.Items[i], a.TextR)
-		if b.Intersect(r).Empty() {
-			continue
+	// 重放会把一条 Item 完整画一遍，所以清掉的区域必须完整包住每条要重画的 Item：
+	// 否则它在 r 之外的那半截会被画第二遍，网点/笔迹凭空变深。
+	for pass := 0; pass <= len(a.Items); pass++ {
+		grown := r
+		for i := range a.Items {
+			b := core.ItemBounds(&a.Items[i], a.TextR)
+			if b.Intersect(r).Empty() {
+				continue
+			}
+			grown = unionBox(grown, b)
 		}
-		core.RenderItem(&a.Items[i], a.Layer, a.Src, a.TextR)
+		grown = grown.Intersect(a.Layer.Bounds())
+		if grown == r {
+			break
+		}
+		r = grown
 	}
+	a.Layer.ClearRect(r)
+	a.replayItems(r)
 	a.layerEmpty = len(a.Items) == 0
 	a.Invalidate(r.Add(a.Sel.X, a.Sel.Y, 0, 0))
 }

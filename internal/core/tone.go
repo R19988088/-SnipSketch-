@@ -149,6 +149,80 @@ func ToneApply(layer *Image, pts []Pt, widths []float64, prof ToneProfile, ink C
 	return box
 }
 
+// ToneCoverMask 把一条网点 Item 的胶囊覆盖描进 mask（1 = 网点区域）。
+// 液化时用这张 mask 把网点像素从液化前的快照里恢复回去：
+// 网点是无损的半调网屏，只能按几何重算，不能被像素级操作吃掉。
+func ToneCoverMask(it *Item, mask []uint8, w, h int) {
+	if it == nil || w <= 0 || h <= 0 || len(mask) < w*h || len(it.Points) == 0 {
+		return
+	}
+	pts := it.Points
+	widths := it.Widths
+	if len(pts) == 1 {
+		r := 1.0
+		if len(widths) > 0 {
+			r = widths[0] / 2
+		}
+		markToneSegment(mask, w, h, pts[0], pts[0], r, r)
+		return
+	}
+	for i := 1; i < len(pts); i++ {
+		wa, wb := 1.0, 1.0
+		if i-1 < len(widths) {
+			wa = widths[i-1]
+		}
+		if i < len(widths) {
+			wb = widths[i]
+		}
+		markToneSegment(mask, w, h, pts[i-1], pts[i], wa/2, wb/2)
+	}
+}
+
+func markToneSegment(mask []uint8, w, h int, a, b Pt, ra, rb float64) {
+	if ra < 0.3 && rb < 0.3 {
+		return
+	}
+	box := BoundsOf([]Pt{a, b}, maxF(ra, rb)+3).ToRect().Intersect(Rect{0, 0, w, h})
+	if box.Empty() {
+		return
+	}
+	cov := make([]float64, box.W*box.H)
+	strokeSegmentCover(cov, box, a, b, ra, rb)
+	for y := 0; y < box.H; y++ {
+		row := (box.Y + y) * w
+		for x := 0; x < box.W; x++ {
+			// 只要覆盖率不为 0 就冻：网点在胶囊边缘还会落一层抗锯齿的薄墨，
+			// 阈值抬高一档就会漏掉那几个像素，被液化推走。
+			if cov[y*box.W+x] > 0 {
+				mask[row+box.X+x] = 1
+			}
+		}
+	}
+}
+
+// RestoreMasked 把 src 里 mask 标记的像素写回 dst（只在 clip 内），返回改动区域。
+func RestoreMasked(dst, src *Image, mask []uint8, clip Rect) Rect {
+	if dst == nil || src == nil || !dst.Valid() || !src.Valid() || dst.W != src.W || dst.H != src.H {
+		return Rect{}
+	}
+	if len(mask) < dst.W*dst.H {
+		return Rect{}
+	}
+	clip = clip.Intersect(Rect{0, 0, dst.W, dst.H})
+	if clip.Empty() {
+		return Rect{}
+	}
+	for y := clip.Y; y < clip.Y+clip.H; y++ {
+		row := y * dst.W
+		for x := clip.X; x < clip.X+clip.W; x++ {
+			if mask[row+x] != 0 {
+				dst.Pix[row+x] = src.Pix[row+x]
+			}
+		}
+	}
+	return clip
+}
+
 // ToneApplySegment 把 a→b 一段胶囊覆盖转成网点，返回改动区域。
 // ink 是网点颜色：点内用它替换内容，点外保留原像素。
 func ToneApplySegment(layer *Image, a, b Pt, ra, rb float64, prof ToneProfile, ink Color) Rect {

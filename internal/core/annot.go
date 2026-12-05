@@ -280,6 +280,22 @@ func ItemBounds(it *Item, txt TextRenderer) Rect {
 	switch it.Tool {
 	case ToolRect, ToolEllipse, ToolHighlight, ToolMosaic:
 		return normalizeRect(it.Start, it.End).Expand(int(it.Width) + 4)
+	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
+		// 画笔没有 Box，必须按几何算。返回空矩形会让局部重放直接跳过这条笔，
+		// 结果就是"调一下网点密度，别的笔迹被清掉"。
+		if len(it.Points) == 0 {
+			return Rect{}
+		}
+		maxW := it.Width
+		for _, w := range it.Widths {
+			if w > maxW {
+				maxW = w
+			}
+		}
+		if maxW < 1 {
+			maxW = 1
+		}
+		return BoundsOf(it.Points, maxW*1.6+4).ToRect()
 	case ToolBucket:
 		return it.Box.Expand(1)
 	case ToolTone:
