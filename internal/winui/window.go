@@ -771,7 +771,7 @@ func (w *Window) pollWintab() bool {
 	if w.wtCtx == 0 {
 		return false
 	}
-	raw := wtLatestPacket(w.wtCtx)
+	raw := wtReadPacket(w.wtCtx, 0)
 	if !raw.Valid {
 		return false
 	}
@@ -899,8 +899,13 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	}
 	isPen := pointerIsPen(pi.PointerType, penOK != 0)
 	pointerContact := pi.PointerFlags&pointerFlagInContact != 0
+	// 新接触按下先把 WinTab 队列排空：驱动常把悬停包和按下包排在一起，
+	// 只看到新鲜悬停包就判定“不是笔”，首帧会先按鼠标 100% 起笔，下一帧再切回笔压。
+	if message == wmPointerDown {
+		w.pollWintab()
+	}
 	wtContact := w.wintabPenContact()
-	if !isPen && wtContact && (message == wmPointerDown || pointerContact) {
+	if !isPen && wtContact && (message == wmPointerDown || (pointerContact && w.penStrokeActive)) {
 		// 少数 Wacom 驱动在 Ink 关闭时把笔报成 PT_MOUSE；WinTab 当前确有
 		// 带压按下包、或 PointerFlags 说在接触，就把它认回笔。
 		isPen = true
@@ -938,14 +943,6 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	// 取压只有这一处：只取当前接触的当前包；没有当前包就用当前 Ink，不回退历史值。
 	pressure, src := w.penPressure(isPen, ink, hasPressure, contact)
 	pressure = firstDabPressure(isPen, message, pressure)
-	if message == wmPointerUp && isPen {
-		// 抬笔事件里的 Ink 压力经常是满值/旧值，不能再取一次；收尾只用
-		// 这一笔最后一次真实接触压力，避免笔尾突然鼓成 100% 或抽成 0.05。
-		if w.app.LastPressure > 0 {
-			pressure = w.app.LastPressure
-			src = "抬笔·本笔最后压力"
-		}
-	}
 	w.app.PenSource = src
 	// 所有指针事件都记，pointerType 能区分笔(3)/触摸(2)/鼠标(4)
 	// 判断输入类型以 PointerType 为准，pen 信息只用于取压。
@@ -1010,6 +1007,8 @@ func (w *Window) handleMouse(message, lParam uintptr) {
 	y := float64(cp.Y - int32(w.vy))
 	penInput := false
 	if message == wmLButtonDown {
+		// 同 PointerDown：新接触先排空 WinTab 队列，避免把已排队的按下包漏在悬停包后面。
+		w.pollWintab()
 		// 鼠标兜底路径也要切断上一支笔的旧压力，避免切换设备后沿用旧笔压。
 		// 但笔自己的 pointer down 还在进行时，成对的鼠标消息不能反过来清掉笔压。
 		if !w.pointerDown && !w.strokeOn {
@@ -1029,13 +1028,6 @@ func (w *Window) handleMouse(message, lParam uintptr) {
 	pressure, src := w.penPressure(penInput, 1, false, contact)
 	if message == wmLButtonDown {
 		pressure = firstDabPressure(penInput, wmPointerDown, pressure)
-	}
-	if message == wmLButtonUp && penInput {
-		// 同 PointerUp：鼠标兜底路径的抬笔事件也不能再取一次压力。
-		if w.app.LastPressure > 0 {
-			pressure = w.app.LastPressure
-			src = "抬笔·本笔最后压力"
-		}
 	}
 	w.app.PenSource = src
 	switch message {
