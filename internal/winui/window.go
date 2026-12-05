@@ -938,6 +938,14 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	// 取压只有这一处：只取当前接触的当前包；没有当前包就用当前 Ink，不回退历史值。
 	pressure, src := w.penPressure(isPen, ink, hasPressure, contact)
 	pressure = firstDabPressure(isPen, message, pressure)
+	if message == wmPointerUp && isPen {
+		// 抬笔事件里的 Ink 压力经常是满值/旧值，不能再取一次；收尾只用
+		// 这一笔最后一次真实接触压力，避免笔尾突然鼓成 100% 或抽成 0.05。
+		if w.app.LastPressure > 0 {
+			pressure = w.app.LastPressure
+			src = "抬笔·本笔最后压力"
+		}
+	}
 	w.app.PenSource = src
 	// 所有指针事件都记，pointerType 能区分笔(3)/触摸(2)/鼠标(4)
 	// 判断输入类型以 PointerType 为准，pen 信息只用于取压。
@@ -1021,6 +1029,13 @@ func (w *Window) handleMouse(message, lParam uintptr) {
 	pressure, src := w.penPressure(penInput, 1, false, contact)
 	if message == wmLButtonDown {
 		pressure = firstDabPressure(penInput, wmPointerDown, pressure)
+	}
+	if message == wmLButtonUp && penInput {
+		// 同 PointerUp：鼠标兜底路径的抬笔事件也不能再取一次压力。
+		if w.app.LastPressure > 0 {
+			pressure = w.app.LastPressure
+			src = "抬笔·本笔最后压力"
+		}
 	}
 	w.app.PenSource = src
 	switch message {

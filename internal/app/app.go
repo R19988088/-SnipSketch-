@@ -414,6 +414,11 @@ func (a *App) PointerDown(p core.Pt, pressure float64, isPen bool) {
 		return
 	}
 
+	// 同一次接触的重复 down 不能再 beginAnnotation：上一次的 stroke 还在，
+	// 再进来会重置 mask、在同一位置重新起一笔，首帧就会多叠一层。
+	if a.stroke != nil {
+		return
+	}
 	a.beginAnnotation(p, pressure, isPen)
 }
 
