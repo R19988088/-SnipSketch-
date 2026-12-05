@@ -43,12 +43,10 @@ func liquifyFalloff(distance, radius, hardRadius, strength float64) float64 {
 	return weight * 0.82 * clampF(strength, 0, 1)
 }
 
-// Step 在快照 snap 与目标 dst 上推进一次位移场，返回改动区域。
-// dx,dy 是本次指针位移；mode 0=推动，1=膨胀，2=收缩。
-func (f *LiquifyField) Step(snap, dst *Image, cx, cy, radius, hardRadius, dx, dy, strength float64, mode int) Rect {
-	if snap == nil || dst == nil || !snap.Valid() || snap.W != f.W || snap.H != f.H {
-		return Rect{}
-	}
+// AccStep 只推进位移场、不碰像素，返回受影响的方框。
+// 重放（撤销/重建/提笔提交）时先连续 AccStep 累出最终场，再用 WarpRect 一次采样，
+// 比"每步都重采样一遍"快几十倍。
+func (f *LiquifyField) AccStep(cx, cy, radius, hardRadius, dx, dy, strength float64, mode int) Rect {
 	if radius < 1 {
 		return Rect{}
 	}
@@ -116,21 +114,103 @@ func (f *LiquifyField) Step(snap, dst *Image, cx, cy, radius, hardRadius, dx, dy
 			f.Dy[idx] = ndy[i]
 		}
 	}
-	// 2) 按新位移场从快照重采样输出。
-	for y := y0; y < y1; y++ {
-		for x := x0; x < x1; x++ {
-			idx := y*f.W + x
-			dst.Set(x, y, sampleCatmullRom(snap, float64(x)+0.5+float64(f.Dx[idx]), float64(y)+0.5+float64(f.Dy[idx])))
-		}
-	}
 	return Rect{x0, y0, x1 - x0, y1 - y0}
 }
 
-// sampleCatmullRom 用 Catmull-Rom 双三次核对源图采样，坐标是像素中心坐标系。
+// Step 在快照 snap 与目标 dst 上推进一次位移场并重采样，返回改动区域。
+// dx,dy 是本次指针位移；mode 0=推动，1=膨胀，2=收缩。
+// fast=true 是拖动预览（双线性，快四倍）；false 是高质量 Catmull-Rom。
+func (f *LiquifyField) Step(snap, dst *Image, cx, cy, radius, hardRadius, dx, dy, strength float64, mode int, fast bool) Rect {
+	if snap == nil || dst == nil || !snap.Valid() || snap.W != f.W || snap.H != f.H {
+		return Rect{}
+	}
+	box := f.AccStep(cx, cy, radius, hardRadius, dx, dy, strength, mode)
+	if box.Empty() {
+		return Rect{}
+	}
+	for y := box.Y; y < box.Y+box.H; y++ {
+		for x := box.X; x < box.X+box.W; x++ {
+			idx := y*f.W + x
+			sx := float64(x) + 0.5 + float64(f.Dx[idx])
+			sy := float64(y) + 0.5 + float64(f.Dy[idx])
+			if fast {
+				dst.Set(x, y, sampleBilinear(snap, sx, sy))
+				continue
+			}
+			dst.Set(x, y, sampleCatmullRom(snap, sx, sy))
+		}
+	}
+	return box
+}
+
+// sampleBilinear 用双线性采样源图（预览用）。边界外按最近的边缘像素处理。
+func sampleBilinear(im *Image, x, y float64) Color {
+	if !im.Valid() {
+		return Color{}
+	}
+	x -= 0.5
+	y -= 0.5
+	fx := floor(x)
+	fy := floor(y)
+	tx := x - fx
+	ty := y - fy
+	x0 := clampLocal(int(fx), 0, im.W-1)
+	y0 := clampLocal(int(fy), 0, im.H-1)
+	x1 := clampLocal(int(fx)+1, 0, im.W-1)
+	y1 := clampLocal(int(fy)+1, 0, im.H-1)
+	p00 := im.Pix[y0*im.W+x0]
+	p10 := im.Pix[y0*im.W+x1]
+	p01 := im.Pix[y1*im.W+x0]
+	p11 := im.Pix[y1*im.W+x1]
+	mix := func(shift uint) uint8 {
+		a := float64(p00>>shift&0xFF)*(1-tx)*(1-ty) + float64(p10>>shift&0xFF)*tx*(1-ty) +
+			float64(p01>>shift&0xFF)*(1-tx)*ty + float64(p11>>shift&0xFF)*tx*ty
+		v := round(a)
+		if v < 0 {
+			v = 0
+		}
+		if v > 255 {
+			v = 255
+		}
+		return uint8(v)
+	}
+	return Color{R: mix(16), G: mix(8), B: mix(0), A: mix(24)}
+}
+
+// WarpRect 用最终位移场把 box 内的像素从快照重新采一遍（Catmull-Rom，高质量）。
+// 提笔提交时用它覆盖拖动期的廉价预览，所以拖动多快都不影响成品清晰度。
+func (f *LiquifyField) WarpRect(snap, dst *Image, box Rect) Rect {
+	if snap == nil || dst == nil || !snap.Valid() || snap.W != f.W || snap.H != f.H {
+		return Rect{}
+	}
+	box = box.Intersect(dst.Bounds())
+	if box.Empty() {
+		return Rect{}
+	}
+	for y := box.Y; y < box.Y+box.H; y++ {
+		for x := box.X; x < box.X+box.W; x++ {
+			idx := y*f.W + x
+			dx := float64(f.Dx[idx])
+			dy := float64(f.Dy[idx])
+			if dx == 0 && dy == 0 {
+				dst.Pix[idx] = snap.Pix[idx]
+				continue
+			}
+			dst.Set(x, y, sampleCatmullRom(snap, float64(x)+0.5+dx, float64(y)+0.5+dy))
+		}
+	}
+	return box
+}
+
+// sampleCatmullRom 用 Catmull-Rom 双三次核对源图采样。
+// 坐标是"像素中心坐标系"（像素中心在整数 + 0.5），所以先减 0.5 换成
+// "像素下标坐标系"：不这样做的话零位移处也会被搬半个像素、整片发糊。
 func sampleCatmullRom(im *Image, x, y float64) Color {
 	if !im.Valid() {
 		return Color{}
 	}
+	x -= 0.5
+	y -= 0.5
 	baseX := int(floor(x))
 	baseY := int(floor(y))
 	wx := catmullWeights(x - float64(baseX))
@@ -237,9 +317,13 @@ func LiquifyReplay(layer *Image, it *Item) Rect {
 		dx := p.X - prev.X
 		dy := p.Y - prev.Y
 		if dx*dx+dy*dy >= 0.25 {
-			box = unionRect(box, field.Step(snap, layer, p.X, p.Y, it.Width/2, hard, dx, dy, strength, mode))
+			// 只累位移场；像素最后一次搬完（比每步都重采样快几十倍）
+			box = unionRect(box, field.AccStep(p.X, p.Y, it.Width/2, hard, dx, dy, strength, mode))
 		}
 		prev = p
 	}
-	return box
+	if box.Empty() {
+		return Rect{}
+	}
+	return field.WarpRect(snap, layer, box)
 }

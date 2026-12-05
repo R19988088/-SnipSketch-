@@ -35,21 +35,21 @@ func TestLiquifyKeepsToneLossless(t *testing.T) {
 	a.ToneScale = 1
 	a.ToneProfiles[1] = core.ToneProfile{Density: 60, Angle: 45, Scale: 1, Pattern: 2}
 
-	// 红笔：放在网点带下方，用来证明液化确实推动了像素
+	// 红笔横线：local y≈170，横跨 x 60..360；液化在 local x≈120 竖直穿过
 	a.Tool = core.ToolPen
 	a.Width = 10
 	a.Pressure = false
 	a.Color = core.RGB(200, 30, 30)
-	a.beginAnnotation(core.Pt{X: 400, Y: 470}, 1, false)
-	for i := 1; i <= 10; i++ {
-		a.PointerMove(core.Pt{X: 400 + float64(i)*24, Y: 470}, 1, false)
+	a.beginAnnotation(core.Pt{X: 560, Y: 470}, 1, false)
+	for i := 1; i <= 12; i++ {
+		a.PointerMove(core.Pt{X: 560 + float64(i)*25, Y: 470}, 1, false)
 	}
-	a.PointerUp(core.Pt{X: 640, Y: 470}, 1, false)
+	a.PointerUp(core.Pt{X: 860, Y: 470}, 1, false)
 	a.Commit()
 
-	// 黑网点压在中间
+	// 黑网点点带压在笔迹上方一点：local x 120..264、y≈80
 	a.Color = core.RGB(0, 0, 0)
-	drawToneForTest(a, 600, 380)
+	drawToneForTest(a, 620, 380)
 	toneIdx := len(a.Items) - 1
 	if a.Items[toneIdx].Tool != core.ToolTone {
 		t.Fatalf("最后一个 Item 不是网点: %v", a.Items[toneIdx].Tool)

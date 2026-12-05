@@ -67,7 +67,7 @@ func TestLiqHardnessChangesOutput(t *testing.T) {
 	run := func(hard float64) float64 {
 		dst := src.Clone()
 		f := NewLiquifyField(200, 200)
-		f.Step(src, dst, 100, 100, 40, 40*hard, 8, 0, 1, 0)
+		f.Step(src, dst, 100, 100, 40, 40*hard, 8, 0, 1, 0, false)
 		// 取半径内侧 r=20 的位移（中心 (100,100)）
 		return float64(f.Dx[100*200+120])
 	}

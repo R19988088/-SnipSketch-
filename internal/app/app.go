@@ -97,6 +97,8 @@ type App struct {
 	toneSeq uint64
 	// toneBox 是网点层当前的总包围盒，液化拖动时用它算失效区。
 	toneBox core.Rect
+	// liqDirty 是本次液化真正改过的区域：提笔提交只在这块里重采样。
+	liqDirty core.Rect
 	// 网点也走同一套压感稳定器：压力→笔径只有一条链路。
 	toneStab    *core.Stabilizer
 	toneLast    core.Pt
@@ -554,6 +556,13 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 				// 先把"这支液化把已有网点推到哪儿"记下来，再落 Item：
 				// 网点不参与像素采样，靠这份几何映射被无损液化。
 				a.curItem.ToneWarp = a.captureToneWarp()
+				// 提笔提交：拖动期是廉价的双线性预览，这里用最终位移场把整段
+				// 液化区域从开始时的快照重画一遍（Catmull-Rom），成品只留这一份。
+				if a.liquifySnap != nil && a.liquifyField != nil && !a.liqDirty.Empty() {
+					if box := a.liquifyField.WarpRect(a.liquifySnap, a.Layer, a.liqDirty); !box.Empty() {
+						a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
+					}
+				}
 				a.Items = append(a.Items, *a.curItem)
 				a.Redo = nil
 				if a.Tone != nil {
@@ -564,6 +573,7 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 			}
 			a.curItem = nil
 			a.dragBox = core.Rect{}
+			a.liqDirty = core.Rect{}
 			a.liquifySnap = nil
 			a.liquifyField = nil
 			return
@@ -876,6 +886,8 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		a.liquifySnap = a.Layer.Clone()
 		a.liquifyField = core.NewLiquifyField(a.Layer.W, a.Layer.H)
 		a.toneBox = a.toneUnionBox()
+		// 拖动期的预览会一直覆盖 Layer，提笔才按快照重画一次。
+		a.liqDirty = core.Rect{}
 	case core.ToolTone:
 		// 网点走和画笔同一条链路：稳定器出压力 → 同一个 SizeForPressure 换笔径。
 		// 旧实现直接拿 a.Width（画笔直径）落段，工具条的「直径」只作用于第一个点，
@@ -996,19 +1008,14 @@ func (a *App) updateLiquify(p core.Pt) {
 	for i := 1; i <= steps; i++ {
 		cx := prev.X + stepX*float64(i)
 		cy := prev.Y + stepY*float64(i)
-		box := a.liquifyField.Step(a.liquifySnap, a.Layer, cx, cy, radius, 0, stepX, stepY, still, mode)
+		// 拖动期只做双线性预览：一次只搬一个笔刷方框，几毫秒。
+		// 提笔时再用最终位移场做一次 Catmull-Rom 提交（WarpRect）。
+		box := a.liquifyField.Step(a.liquifySnap, a.Layer, cx, cy, radius, 0, stepX, stepY, still, mode, true)
 		if !box.Empty() {
 			a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 			a.dragBox = unionBox(a.dragBox, box)
+			a.liqDirty = unionBox(a.liqDirty, box)
 			a.curItem.Box = a.dragBox
-		}
-		// 网点跟着位移场走：只改几何、按网屏重画，所以液化中的网点仍然是无损的。
-		if a.Tone != nil && a.Tone.Valid() {
-			oldTone := a.toneBox
-			a.toneBox = a.renderToneLayer(a.liquifyField)
-			if u := unionBox(oldTone, a.toneBox); !u.Empty() {
-				a.Invalidate(u.Add(a.Sel.X, a.Sel.Y, 0, 0))
-			}
 		}
 	}
 	a.curItem.Points = append(a.curItem.Points, loc)
