@@ -324,14 +324,29 @@ func (s *Stroke) mixBatch(dabs []mixDab) {
 		if soft < 0.5 {
 			soft = 0.5
 		}
-		x0 := maxInt(0, int(math.Floor(d.X-d.R-1)))
-		y0 := maxInt(0, int(math.Floor(d.Y-d.R-1)))
-		x1 := mini(dst.W, int(math.Ceil(d.X+d.R+1)))
-		y1 := mini(dst.H, int(math.Ceil(d.Y+d.R+1)))
+		tri := s.Tip == TipTriangle && s.Mix != nil && s.Mix.params.Pure
+		var stamp triStamp
+		reach := d.R + 1
+		if tri {
+			stamp = newTriStamp(d.R)
+			reach = d.R*1.1 + 1
+		}
+		x0 := maxInt(0, int(math.Floor(d.X-reach)))
+		y0 := maxInt(0, int(math.Floor(d.Y-reach)))
+		x1 := mini(dst.W, int(math.Ceil(d.X+reach)))
+		y1 := mini(dst.H, int(math.Ceil(d.Y+reach)))
 		for y := y0; y < y1; y++ {
 			dy := float64(y) + 0.5 - d.Y
 			for x := x0; x < x1; x++ {
 				dx := float64(x) + 0.5 - d.X
+				if tri {
+					cov := stamp.cover(dx, dy, soft) * d.Flow
+					if cov <= 0.002 {
+						continue
+					}
+					mixLayPixel(dst, x, y, cov, paint)
+					continue
+				}
 				dist := math.Sqrt(dx*dx + dy*dy)
 				if dist >= d.R+1 {
 					continue
@@ -459,6 +474,7 @@ func replayWetStroke(layer *Image, it *Item, p MixParams, kind BrushKind) Rect {
 		w = 1
 	}
 	s := NewStroke(NewMask(1, 1), layer, 0, 0, kind, it.Color, w, PressureSettings{}, it.Seed)
+	s.Tip = TipShape(it.Tip)
 	s.Opacity = float64(it.Alpha()) / 255
 	if s.Opacity <= 0 {
 		return Rect{}

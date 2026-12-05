@@ -48,6 +48,7 @@ type Stroke struct {
 	OffsetX   int
 	OffsetY   int
 	Seed      uint32
+	Tip       TipShape // 笔头形状：圆形（默认）/ 三角
 
 	stab       *Stabilizer
 	lastStamp  Pt

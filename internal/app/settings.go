@@ -31,6 +31,8 @@ type userSettings struct {
 	MixBlend    *float64 `json:"mixBlend,omitempty"`
 	MixDilution *float64 `json:"mixDilution,omitempty"`
 	MixPersist  *float64 `json:"mixPersist,omitempty"`
+	// BrushTip 是基础画笔的笔头形状：0 圆形（默认）/ 1 三角。
+	BrushTip *float64 `json:"brushTip,omitempty"`
 }
 
 const (
@@ -69,6 +71,17 @@ func defaultWidth() float64 {
 		return w
 	}
 	return defaultBrushWidth
+}
+
+// defaultBrushTip 恢复基础画笔的笔头形状：0 圆形（默认）/ 1 三角。
+func defaultBrushTip() int {
+	if v := loadSettings().BrushTip; v != nil {
+		t := int(*v + 0.5)
+		if t >= 0 && t <= 1 {
+			return t
+		}
+	}
+	return 0
 }
 
 // defaultOpacity 固定返回 1。

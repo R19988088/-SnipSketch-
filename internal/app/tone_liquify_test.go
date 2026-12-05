@@ -119,6 +119,144 @@ func TestLiquifyKeepsToneLossless(t *testing.T) {
 	}
 }
 
+// 稀疏节点的网点（稳定器在快速划动时只落几个点、段很长）液化后也不能有糊边/破洞：
+// 只给端点附近的瓦片重画是不够的，段中间的网点同样被推动。
+func TestLiquifyToneSparseSegmentsStayLossless(t *testing.T) {
+	a := newTestApp(t)
+	a.TonePattern = 2
+	a.ToneDiameter = 26
+	a.ToneDensity = 60
+	a.ToneAngle = 0
+	a.ToneScale = 1
+	a.ToneProfiles[1] = core.ToneProfile{Density: 60, Angle: 0, Scale: 1, Pattern: 2}
+
+	// 手动塞一条只有 3 个点的超长网点带（每段 400px）
+	a.Items = append(a.Items, core.Item{
+		Tool:        core.ToolTone,
+		Points:      []core.Pt{{X: 80, Y: 200}, {X: 480, Y: 200}, {X: 880, Y: 200}},
+		Widths:      []float64{26, 26, 26},
+		Color:       core.RGB(0, 0, 0),
+		ToneSet:     true,
+		TonePattern: 2,
+		ToneDensity: 60,
+		ToneAngle:   0,
+		ToneScale:   1,
+		Seq:         7,
+		Box:         core.Rect{X: 60, Y: 170, W: 840, H: 60},
+	})
+	a.Tone = core.NewImage(a.Layer.W, a.Layer.H)
+	a.renderToneLayer()
+
+	a.Tool = core.ToolLiquify
+	a.LiquifyDiameter = 60
+	a.beginAnnotation(core.Pt{X: 300, Y: 320}, 1, false)
+	for i := 1; i <= 10; i++ {
+		a.PointerMove(core.Pt{X: 300 + float64(i)*30, Y: 320 - float64(i)*24}, 1, false)
+	}
+	a.PointerUp(core.Pt{X: 600, Y: 80}, 1, false)
+	a.Commit()
+
+	warp := a.toneWarpMap()
+	full := core.NewImage(a.Tone.W, a.Tone.H)
+	for i := range a.Items {
+		it := a.Items[i]
+		if it.Tool != core.ToolTone {
+			continue
+		}
+		pts := it.Points
+		if m, ok := warp[it.Seq]; ok && len(m) == len(it.Points) {
+			pts = m
+		}
+		cp := it
+		cp.Points = pts
+		core.RenderItem(&cp, full, a.Src, a.TextR)
+	}
+	if d := countDiffPixels(a.Tone, full, a.Tone.Bounds()); d != 0 {
+		t.Fatalf("稀疏网点液化后和全量重建差 %d 像素（糊边/破洞）", d)
+	}
+}
+
+// 斜穿瓦片角的长段：精确的"线段到矩形距离"必须把每个被胶囊碰到的瓦片都标上，
+// 否则提笔后那些瓦片会留下拖动期的糊边（网点破损）。
+func TestToneTileMaskSegmentCoversDiagonal(t *testing.T) {
+	m := newToneTileMask(2000, 2000)
+	a := core.Pt{X: 10, Y: 10}
+	b := core.Pt{X: 1990, Y: 1500}
+	r := 2.0
+	m.markSegment(a, b, r)
+	for i := 0; i <= 20000; i++ {
+		tf := float64(i) / 20000
+		x := a.X + (b.X-a.X)*tf
+		y := a.Y + (b.Y-a.Y)*tf
+		tx := int(x) / toneTileSize
+		ty := int(y) / toneTileSize
+		if tx >= m.cols {
+			tx = m.cols - 1
+		}
+		if ty >= m.rows {
+			ty = m.rows - 1
+		}
+		if !m.bits[ty*m.cols+tx] {
+			t.Fatalf("线段上的点 (%v,%v) 所在瓦片没被标记", x, y)
+		}
+	}
+}
+
+// 稀疏节点 + 斜向长段：液化提笔后的网点层必须和全量几何重建一致。
+func TestLiquifyToneDiagonalSparseLossless(t *testing.T) {
+	a := newTestApp(t)
+	a.TonePattern = 2
+	a.ToneDiameter = 14
+	a.ToneDensity = 70
+	a.ToneAngle = 30
+	a.ToneScale = 1
+	a.ToneProfiles[1] = core.ToneProfile{Density: 70, Angle: 30, Scale: 1, Pattern: 2}
+
+	a.Items = append(a.Items, core.Item{
+		Tool:        core.ToolTone,
+		Points:      []core.Pt{{X: 100, Y: 100}, {X: 500, Y: 420}, {X: 900, Y: 740}},
+		Widths:      []float64{14, 14, 14},
+		Color:       core.RGB(0, 0, 0),
+		ToneSet:     true,
+		TonePattern: 2,
+		ToneDensity: 70,
+		ToneAngle:   30,
+		ToneScale:   1,
+		Seq:         9,
+		Box:         core.Rect{X: 90, Y: 90, W: 820, H: 660},
+	})
+	a.Tone = core.NewImage(a.Layer.W, a.Layer.H)
+	a.renderToneLayer()
+
+	a.Tool = core.ToolLiquify
+	a.LiquifyDiameter = 50
+	a.beginAnnotation(core.Pt{X: 700, Y: 900}, 1, false)
+	for i := 1; i <= 12; i++ {
+		a.PointerMove(core.Pt{X: 700 - float64(i)*20, Y: 900 - float64(i)*45}, 1, false)
+	}
+	a.PointerUp(core.Pt{X: 460, Y: 360}, 1, false)
+	a.Commit()
+
+	warp := a.toneWarpMap()
+	full := core.NewImage(a.Tone.W, a.Tone.H)
+	for i := range a.Items {
+		it := a.Items[i]
+		if it.Tool != core.ToolTone {
+			continue
+		}
+		pts := it.Points
+		if m, ok := warp[it.Seq]; ok && len(m) == len(it.Points) {
+			pts = m
+		}
+		cp := it
+		cp.Points = pts
+		core.RenderItem(&cp, full, a.Src, a.TextR)
+	}
+	if d := countDiffPixels(a.Tone, full, a.Tone.Bounds()); d != 0 {
+		t.Fatalf("斜向稀疏网点液化后和全量重建差 %d 像素（糊边/破洞）", d)
+	}
+}
+
 // 液化提笔后网点只重画被推动的那一小块，结果必须和整层重建逐像素一致：
 // 否则没被推动的网点边上会出现接缝（局部重画漏了/多了一颗点）。
 func TestLiquifyTonePartialRebuildMatchesFull(t *testing.T) {

@@ -27,6 +27,8 @@ type settingsData struct {
 	MixBlend    *float64 `json:"mixBlend,omitempty"`
 	MixDilution *float64 `json:"mixDilution,omitempty"`
 	MixPersist  *float64 `json:"mixPersist,omitempty"`
+	// BrushTip 是基础画笔的笔头形状：0 圆形 / 1 三角。
+	BrushTip *float64 `json:"brushTip,omitempty"`
 }
 
 var (
@@ -82,7 +84,7 @@ func persistSettings(p string, s settingsData) error {
 	if err := patchSettingsFile(p, map[string]any{"save_dir": s.SaveDir}); err != nil {
 		return err
 	}
-	if s.Width != nil || s.MixWidth != nil || s.MixBlend != nil || s.MixDilution != nil || s.MixPersist != nil {
+	if s.Width != nil || s.MixWidth != nil || s.MixBlend != nil || s.MixDilution != nil || s.MixPersist != nil || s.BrushTip != nil {
 		patch := map[string]any{}
 		if s.Width != nil {
 			patch["width"] = *s.Width
@@ -98,6 +100,9 @@ func persistSettings(p string, s settingsData) error {
 		}
 		if s.MixPersist != nil {
 			patch["mixPersist"] = *s.MixPersist
+		}
+		if s.BrushTip != nil {
+			patch["brushTip"] = *s.BrushTip
 		}
 		return patchSettingsFile(p, patch)
 	}
@@ -234,6 +239,8 @@ type settingsState struct {
 	rows          []settingsRow
 	dragRow       int
 	lastPatchSave bool
+	// tip 是基础画笔的笔头形状：0 圆形 / 1 三角（设置页顶部的两个小按钮）。
+	tip int
 }
 
 // settingsRow 是设置页里一行手绘滑块。key 是写进 settings.json 的字段名；
@@ -291,8 +298,14 @@ func runSettingsWindow() {
 		scale = float64(dpi) / 96
 	}
 
-	st := &settingsState{scale: scale, w: int(520 * scale), h: int(424 * scale), pathText: currentSaveDir()}
+	st := &settingsState{scale: scale, w: int(520 * scale), h: int(458 * scale), pathText: currentSaveDir()}
 	st.rows = buildBrushRows(st)
+	st.tip = 0
+	if v := readSettingsNow().BrushTip; v != nil {
+		if t := int(*v + 0.5); t == 1 {
+			st.tip = 1
+		}
+	}
 	style := uintptr(wsOverlapped | wsCaption | wsSysMenu)
 
 	var wr rect
@@ -433,9 +446,22 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 
-	case 0x0201: // WM_LBUTTONDOWN：落在滑块行上就开始拖
+	case 0x0201: // WM_LBUTTONDOWN：笔头小按钮或滑块行
 		if st != nil {
 			x, y := lparamXY(lParam)
+			for i := 0; i < 2; i++ {
+				x0, cy, x1, h := tipChipBox(st, i)
+				if x >= x0 && x <= x1 && y >= cy && y <= cy+h {
+					if st.tip != i {
+						st.tip = i
+						pInvalidateRect.Call(hwnd, 0, 0)
+						if err := patchSettingsFile(settingsFile(), map[string]any{"brushTip": i}); err != nil {
+							messageBox("速写截图", "保存画笔设置失败："+err.Error())
+						}
+					}
+					return 0
+				}
+			}
 			for i := range st.rows {
 				r := &st.rows[i]
 				pad := int(7 * st.scale)
@@ -516,11 +542,21 @@ func buildBrushRows(st *settingsState) []settingsRow {
 	}
 	return []settingsRow{
 		row(160, "大小", "width", false, 1, 500, num(cfg.Width, 4, 1, 500)),
-		row(240, "大小", "mixWidth", false, 1, 500, num(cfg.MixWidth, 16, 1, 500)),
-		row(272, "混色", "mixBlend", true, 0, 1, num(cfg.MixBlend, 0.6, 0, 1)),
-		row(300, "稀释", "mixDilution", true, 0, 1, num(cfg.MixDilution, 0, 0, 1)),
-		row(328, "持久", "mixPersist", true, 0, 1, num(cfg.MixPersist, 0.5, 0, 1)),
+		row(266, "大小", "mixWidth", false, 1, 500, num(cfg.MixWidth, 16, 1, 500)),
+		row(298, "混色", "mixBlend", true, 0, 1, num(cfg.MixBlend, 0.6, 0, 1)),
+		row(330, "稀释", "mixDilution", true, 0, 1, num(cfg.MixDilution, 0, 0, 1)),
+		row(362, "持久", "mixPersist", true, 0, 1, num(cfg.MixPersist, 0.5, 0, 1)),
 	}
+}
+
+// tipChipBox 是笔头两个小按钮的矩形（0 圆形 / 1 三角），绘制和点击命中共用。
+func tipChipBox(st *settingsState, i int) (x0, y, x1, h int) {
+	s := st.scale
+	x0 = int(96*s) + i*int(100*s)
+	y = int(192 * s)
+	x1 = x0 + int(92*s)
+	h = int(26 * s)
+	return
 }
 
 // settingsRowFromX 按滑块轨道上的横坐标更新某一行取值（整数像素 / 整数百分比）。
@@ -586,9 +622,35 @@ func drawBrushSections(hdc uintptr, st *settingsState, w int) {
 	// 区块标题
 	text("画笔", int(24*s), int(118*s), w, label, st.fontLabel, 0)
 	text("普通画笔", int(24*s), int(142*s), w, muted, st.fontHint, 0)
-	text("混合画笔", int(24*s), int(196*s), w, label, st.fontLabel, 0)
+	text("混合画笔", int(24*s), int(226*s), w, label, st.fontLabel, 0)
 	text("混色 / 稀释 / 持久 只影响混合画笔。",
-		int(24*s), int(212*s), w, muted, st.fontHint, 0)
+		int(24*s), int(242*s), w, muted, st.fontHint, 0)
+
+	// 笔头形状：两个小按钮，选中填色。
+	text("笔头", int(24*s), int(192*s), w, muted, st.fontHint, 0)
+	for i, name := range []string{"圆形", "三角"} {
+		x0, y, x1, h := tipChipBox(st, i)
+		c := rect{int32(x0), int32(y), int32(x1), int32(y + h)}
+		if st.tip == i {
+			fb, _, _ := pCreateSolidBrush.Call(accent)
+			pFillRect.Call(hdc, uintptr(unsafe.Pointer(&c)), fb)
+			pDeleteObject.Call(fb)
+			ch := rect{int32(x0), int32(y), int32(x1), int32(y + h)}
+			pSetTextColor.Call(hdc, mkColor(255, 255, 255))
+			pSelectObject.Call(hdc, st.fontHint)
+			pDrawTextW.Call(hdc, uintptr(unsafe.Pointer(utf16Ptr(name))), ^uintptr(0),
+				uintptr(unsafe.Pointer(&ch)), dtCenter|dtVCenter|dtSingleLine)
+		} else {
+			fb, _, _ := pCreateSolidBrush.Call(mkColor(238, 240, 243))
+			pFillRect.Call(hdc, uintptr(unsafe.Pointer(&c)), fb)
+			pDeleteObject.Call(fb)
+			ch := rect{int32(x0), int32(y), int32(x1), int32(y + h)}
+			pSetTextColor.Call(hdc, mkColor(31, 34, 38))
+			pSelectObject.Call(hdc, st.fontHint)
+			pDrawTextW.Call(hdc, uintptr(unsafe.Pointer(utf16Ptr(name))), ^uintptr(0),
+				uintptr(unsafe.Pointer(&ch)), dtCenter|dtVCenter|dtSingleLine)
+		}
+	}
 
 	bg, _, _ := pCreateSolidBrush.Call(trackBg)
 	for _, r := range st.rows {

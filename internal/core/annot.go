@@ -210,6 +210,8 @@ type Item struct {
 	// Wet 为真时普通画笔记的是湿笔（和混合画笔同一条落章链路，只是不混色），
 	// 重放走 WetReplay；false 是旧遮罩链路。
 	Wet bool
+	// Tip 是基础画笔的笔头形状：0 圆形（默认）/ 1 三角。
+	Tip int
 	// Pressures 记录混合画笔每个节点的压感：混色按压力缩放，重放必须用同一组压力，
 	// 否则撤销重绘时同一笔的颜色会跑偏。
 	Pressures []float64

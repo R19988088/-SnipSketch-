@@ -58,6 +58,8 @@ type App struct {
 	Color   core.Color
 	Width   float64
 	Opacity float64
+	// BrushTip 是基础画笔的笔头形状：0 圆形（默认）/ 1 三角。
+	BrushTip int
 	// ToolbarOnSeparateWindow 为 true 时工具条由独立窗口显示，
 	// 主覆盖层不再合成它；这样投影交给系统 DWM 画。
 	ToolbarOnSeparateWindow bool
@@ -110,6 +112,10 @@ type App struct {
 	toneBox core.Rect
 	// liqDirty 是本次液化真正改过的区域：提笔提交只在这块里重采样。
 	liqDirty core.Rect
+	// liqToneDirty 记录拖动期网点预览真正被双线性搬过的每块矩形。
+	// 提笔时先把这些块从快照还原，再只重画"网点被推动"的瓦片；
+	// 否则预览留下的糊边会留在没被标到的瓦片上——用户看到的"网点破损"。
+	liqToneDirty []core.Rect
 	// 网点也走同一套压感稳定器：压力→笔径只有一条链路。
 	toneStab    *core.Stabilizer
 	toneLast    core.Pt
@@ -225,6 +231,7 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 		BucketTolerance: defaultBucketTolerance(),
 		MosaicBlock:     defaultMosaicBlock(),
 		TonePattern:     defaultTonePattern(),
+		BrushTip:        defaultBrushTip(),
 		MixWidth:        defaultMixWidth(),
 		Pressure:        true,
 		PS:              core.DefaultPressureSettings(),
@@ -602,16 +609,28 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 				a.Redo = nil
 				// 网点只重画"真正被推动"的瓦片：没被推过的网点一个像素都不碰，
 				// 对角线的包围盒里大片空区也不会跟着重画。
-				if a.Tone != nil && a.Tone.Valid() && toneTiles != nil {
-					if box := a.renderToneTiles(toneTiles); !box.Empty() {
-						a.toneBox = a.toneUnionBox()
-						a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
+				// 先把拖动期双线性预览搬过的块恢复成快照，清掉它们留下的糊边；
+				// 被推动的瓦片随后会清空并按几何重画。没有网点被推动时也要恢复，
+				// 否则笔刷边缘碰过、点心没动的网点会留下预览的糊边。
+				if a.Tone != nil && a.Tone.Valid() {
+					if a.liqToneSnap != nil {
+						for _, r := range a.liqToneDirty {
+							a.Tone.CopyRectFrom(a.liqToneSnap, r)
+							a.Invalidate(r.Add(a.Sel.X, a.Sel.Y, 0, 0))
+						}
+					}
+					if toneTiles != nil {
+						if box := a.renderToneTiles(toneTiles); !box.Empty() {
+							a.toneBox = a.toneUnionBox()
+							a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
+						}
 					}
 				}
 			}
 			a.curItem = nil
 			a.dragBox = core.Rect{}
 			a.liqDirty = core.Rect{}
+			a.liqToneDirty = a.liqToneDirty[:0]
 			a.liquifySnap = nil
 			a.liquifyField = nil
 			a.liqToneSnap = nil
@@ -934,6 +953,121 @@ func (m *toneTileMask) mark(cx, cy, r float64) {
 	}
 }
 
+// markSegment 把一条线段胶囊（半径 r）碰到的所有瓦片都打上标记。
+// 只标端点是不够的：稳定器节点可能隔得很远，段中间的网点被推走时，
+// 端点附近的瓦片没被标到，提笔后那些瓦片还留着拖动期的双线性糊边——看起来就是"网点破损"。
+// 这里按瓦片做精确的"线段到矩形距离"判断，斜穿瓦片角的情况也不会漏。
+func (m *toneTileMask) markSegment(a, b core.Pt, r float64) {
+	if m == nil {
+		return
+	}
+	x0 := int(math.Floor((math.Min(a.X, b.X) - r) / toneTileSize))
+	x1 := int(math.Floor((math.Max(a.X, b.X) + r) / toneTileSize))
+	y0 := int(math.Floor((math.Min(a.Y, b.Y) - r) / toneTileSize))
+	y1 := int(math.Floor((math.Max(a.Y, b.Y) + r) / toneTileSize))
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 >= m.cols {
+		x1 = m.cols - 1
+	}
+	if y1 >= m.rows {
+		y1 = m.rows - 1
+	}
+	for ty := y0; ty <= y1; ty++ {
+		for tx := x0; tx <= x1; tx++ {
+			tr := core.Rect{X: tx * toneTileSize, Y: ty * toneTileSize, W: toneTileSize, H: toneTileSize}
+			if segmentRectDistance(a, b, tr) <= r {
+				m.bits[ty*m.cols+tx] = true
+			}
+		}
+	}
+}
+
+// segmentRectDistance 返回线段 ab 到矩形 r 的最短距离（相交为 0）。
+func segmentRectDistance(a, b core.Pt, r core.Rect) float64 {
+	x0, y0 := float64(r.X), float64(r.Y)
+	x1, y1 := float64(r.X+r.W), float64(r.Y+r.H)
+	if segmentHitsRect(a, b, x0, y0, x1, y1) {
+		return 0
+	}
+	best := math.Inf(1)
+	for _, c := range []core.Pt{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}} {
+		if d := pointSegmentDistance(c, a, b); d < best {
+			best = d
+		}
+	}
+	if d := pointRectDistance(a, x0, y0, x1, y1); d < best {
+		best = d
+	}
+	if d := pointRectDistance(b, x0, y0, x1, y1); d < best {
+		best = d
+	}
+	return best
+}
+
+func segmentHitsRect(a, b core.Pt, x0, y0, x1, y1 float64) bool {
+	dx, dy := b.X-a.X, b.Y-a.Y
+	t0, t1 := 0.0, 1.0
+	clip := func(p, q float64) bool {
+		if p == 0 {
+			return q >= 0
+		}
+		t := q / p
+		if p < 0 {
+			if t > t1 {
+				return false
+			}
+			if t > t0 {
+				t0 = t
+			}
+		} else {
+			if t < t0 {
+				return false
+			}
+			if t < t1 {
+				t1 = t
+			}
+		}
+		return true
+	}
+	return clip(-dx, a.X-x0) && clip(dx, x1-a.X) && clip(-dy, a.Y-y0) && clip(dy, y1-a.Y)
+}
+
+func pointSegmentDistance(p, a, b core.Pt) float64 {
+	dx, dy := b.X-a.X, b.Y-a.Y
+	l := dx*dx + dy*dy
+	if l <= 1e-12 {
+		return p.Dist(a)
+	}
+	t := ((p.X-a.X)*dx + (p.Y-a.Y)*dy) / l
+	if t < 0 {
+		t = 0
+	} else if t > 1 {
+		t = 1
+	}
+	return p.Dist(core.Pt{X: a.X + dx*t, Y: a.Y + dy*t})
+}
+
+func pointRectDistance(p core.Pt, x0, y0, x1, y1 float64) float64 {
+	dx := 0.0
+	if p.X < x0 {
+		dx = x0 - p.X
+	} else if p.X > x1 {
+		dx = p.X - x1
+	}
+	dy := 0.0
+	if p.Y < y0 {
+		dy = y0 - p.Y
+	} else if p.Y > y1 {
+		dy = p.Y - y1
+	}
+	return math.Hypot(dx, dy)
+}
+
 func (m *toneTileMask) empty() bool {
 	if m == nil {
 		return true
@@ -1031,11 +1165,13 @@ func (a *App) captureToneWarp() ([]core.ToneWarpEntry, *toneTileMask) {
 			base = mapped
 		}
 		pts := make([]core.Pt, len(base))
+		moved := make([]bool, len(base))
 		any := false
 		for k := range base {
 			pts[k] = a.liquifyField.MapPoint(base[k])
 			if pts[k] != base[k] {
 				any = true
+				moved[k] = true
 				anyMoved = true
 				r := it.Width / 2
 				if k < len(it.Widths) && it.Widths[k] > 0 {
@@ -1044,6 +1180,21 @@ func (a *App) captureToneWarp() ([]core.ToneWarpEntry, *toneTileMask) {
 				tiles.mark(base[k].X, base[k].Y, r+2)
 				tiles.mark(pts[k].X, pts[k].Y, r+2)
 			}
+		}
+		// 段中间也可能被推动：端点任意一个动过，整条段的胶囊都要标上。
+		for k := 1; k < len(base); k++ {
+			if !moved[k-1] && !moved[k] {
+				continue
+			}
+			r := it.Width / 2
+			if k-1 < len(it.Widths) && it.Widths[k-1] > 0 {
+				r = it.Widths[k-1] / 2
+			}
+			if k < len(it.Widths) && it.Widths[k] > 0 && it.Widths[k]/2 > r {
+				r = it.Widths[k] / 2
+			}
+			tiles.markSegment(base[k-1], base[k], r+2)
+			tiles.markSegment(pts[k-1], pts[k], r+2)
 		}
 		if !any {
 			continue
@@ -1152,6 +1303,10 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			Opacity: a.Opacity,
 			// 普通画笔走湿笔链路（和混合画笔同一套落章，只是不混色）。
 			Wet: a.Tool == core.ToolPen,
+			Tip: a.BrushTip,
+		}
+		if a.Tool != core.ToolPen {
+			item.Tip = 0
 		}
 		a.curItem = item
 		if a.mask == nil || a.mask.W != a.Sel.W || a.mask.H != a.Sel.H {
@@ -1160,6 +1315,7 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		a.mask.Reset(a.Sel.W, a.Sel.H)
 		a.stroke = core.NewStroke(a.mask, a.Layer, 0, 0, a.Tool.BrushKind(), a.Color, a.Width, a.pressureSettings(), item.Seed)
 		a.stroke.Opacity = a.Opacity
+		a.stroke.Tip = core.TipShape(item.Tip)
 		d := enterPhase("stroke.Begin")
 		if beginDirty := a.stroke.Begin(loc, pressure, nowMillis()); !beginDirty.Empty() {
 			a.Invalidate(beginDirty.Add(a.Sel.X, a.Sel.Y, 0, 0))
@@ -1212,6 +1368,7 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		a.toneBox = a.toneUnionBox()
 		// 拖动期的预览会一直覆盖 Layer，提笔才按快照重画一次。
 		a.liqDirty = core.Rect{}
+		a.liqToneDirty = a.liqToneDirty[:0]
 	case core.ToolTone:
 		// 网点走和画笔同一条链路：稳定器出压力 → 同一个 SizeForPressure 换笔径。
 		// 旧实现直接拿 a.Width（画笔直径）落段，工具条的「直径」只作用于第一个点，
@@ -1368,7 +1525,9 @@ func (a *App) updateLiquify(p core.Pt) {
 			// 网点和图层走同一套位移：拖动期网点从快照双线性跟手，
 			// 否则图像在动、网点钉在原地，松手才"跳"过去。
 			if a.liqToneSnap != nil {
-				a.liquifyField.WarpRectFast(a.liqToneSnap, a.Tone, box)
+				if tb := a.liquifyField.WarpRectFast(a.liqToneSnap, a.Tone, box); !tb.Empty() {
+					a.liqToneDirty = append(a.liqToneDirty, tb)
+				}
 			}
 			// 逐块报脏，不并包围盒：一次长拖的包围盒会越滾越大，每帧都重合成一大片。
 			a.InvalidateRaw(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
@@ -2801,6 +2960,14 @@ func (a *App) drawCursor(r core.Rect) {
 	a.cursorBox = core.Rect{
 		X: int(a.Cursor.X - rad - 3), Y: int(a.Cursor.Y - rad - 3),
 		W: int(rad*2) + 8, H: int(rad*2) + 8,
+	}
+	if a.Tool == core.ToolPen && a.BrushTip == 1 {
+		// 三角笔头的光标也按三角画，不然圈和落笔形状对不上。
+		pts := core.TipTrianglePoints(a.Cursor, rad)
+		a.Out.StrokePolyline(pts, 1, core.RGBA(255, 255, 255, 190))
+		big := core.TipTrianglePoints(a.Cursor, rad+1)
+		a.Out.StrokePolyline(big, 1, core.RGBA(0, 0, 0, 90))
+		return
 	}
 	a.Out.StrokeCircle(a.Cursor.X, a.Cursor.Y, rad, 1, core.RGBA(255, 255, 255, 190))
 	a.Out.StrokeCircle(a.Cursor.X, a.Cursor.Y, rad+1, 1, core.RGBA(0, 0, 0, 90))

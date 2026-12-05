@@ -64,6 +64,55 @@ func TestPenDoesNotPickUpCanvasColor(t *testing.T) {
 	}
 }
 
+// 三角笔头：手绘与撤销重建逐像素一致，并且形状确实是三角（笔迹上方没有圆头那种覆盖）。
+func TestTriangleTipLiveEqualsRebuild(t *testing.T) {
+	a := newTestApp(t)
+	a.Tool = core.ToolPen
+	a.BrushTip = 1
+	a.Width = 60
+	a.Color = core.RGB(20, 20, 20)
+	a.Pressure = false
+	a.beginAnnotation(core.Pt{X: 640, Y: 600}, 1, false)
+	for i := 1; i <= 8; i++ {
+		a.PointerMove(core.Pt{X: 640 + float64(i)*52, Y: 600}, 1, false)
+	}
+	a.PointerUp(core.Pt{X: 1056, Y: 600}, 1, false)
+
+	idx := len(a.Items) - 1
+	if a.Items[idx].Tip != 1 {
+		t.Fatalf("三角笔头没记进 Item: %d", a.Items[idx].Tip)
+	}
+	// 三角高 1.6r：中心上方 r*0.9 已在形外，圆形笔头则会覆盖。
+	if c := a.Layer.At(850-a.Sel.X, 600-27-a.Sel.Y); c.A != 0 {
+		t.Fatalf("三角笔头在中心上方 27px 还有覆盖，形状没生效: %v", c)
+	}
+	// 中心下方仍在锥体内。
+	if c := a.Layer.At(850-a.Sel.X, 600+10-a.Sel.Y); c.A == 0 {
+		t.Fatalf("三角笔头中心下方缺笔: %v", c)
+	}
+	live := a.Layer.Clone()
+	a.rebuild()
+	if d := countDiffPixels(a.Layer, live, live.Bounds()); d != 0 {
+		t.Fatalf("三角笔头手绘和重建不一致: %d 像素", d)
+	}
+}
+
+// 圆形笔头保持默认：同一位置上方 27px 必须还有笔（半径 30 的圆）。
+func TestRoundTipKeepsCircle(t *testing.T) {
+	a := newTestApp(t)
+	a.Tool = core.ToolPen
+	a.BrushTip = 0
+	a.Width = 60
+	a.Color = core.RGB(20, 20, 20)
+	a.Pressure = false
+	a.beginAnnotation(core.Pt{X: 640, Y: 600}, 1, false)
+	a.PointerMove(core.Pt{X: 1056, Y: 600}, 1, false)
+	a.PointerUp(core.Pt{X: 1056, Y: 600}, 1, false)
+	if c := a.Layer.At(850-a.Sel.X, 600-27-a.Sel.Y); c.A == 0 {
+		t.Fatalf("圆形笔头中心上方 27px 应有覆盖: %v", c)
+	}
+}
+
 // 湿笔的笔迹要能叠出边缘：同一处被多颗章盖过，颜色应比单章更实。
 // 取一条粗笔迹的边缘带，alpha 必须已经累到接近满值，不能出现"半透明毛边"。
 func TestPenStrokeEdgeBuildsUp(t *testing.T) {
