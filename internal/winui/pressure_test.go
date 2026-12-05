@@ -65,33 +65,30 @@ func TestWintabPenContact(t *testing.T) {
 	}
 }
 
-// 鼠标按下要切断上一支笔的取压状态，否则再换回数位板会把旧笔压带进新笔画。
+// 鼠标按下要切断上一支笔的 WinTab 接触缓存。
 func TestMouseContactResetsPenPressure(t *testing.T) {
 	w := Window{
 		wtCtx:      1,
 		wtAt:       time.Now(),
 		wtDown:     true,
 		wtPressure: 0.2,
-		wtSeenDown: true,
 	}
 	w.resetPenPressureForMouse()
-	if w.wtDown || w.wtPressure != 0 || w.wtSeenDown {
-		t.Fatalf("鼠标按下后仍残留笔压状态: down=%v pressure=%v seen=%v",
-			w.wtDown, w.wtPressure, w.wtSeenDown)
+	if w.wtDown || w.wtPressure != 0 {
+		t.Fatalf("鼠标按下后仍残留笔压状态: down=%v pressure=%v", w.wtDown, w.wtPressure)
 	}
 	if !w.wtAt.IsZero() {
 		t.Fatal("鼠标按下后应让 WT 采样时间失效，逼下一支笔重新取包")
 	}
 }
 
-// 不接触时任何压力来源都不能写入当前压力；悬停包只允许被忽略。
+// 不接触时任何压力来源都不能被接受。
 func TestNoContactDoesNotAcceptPressure(t *testing.T) {
 	w := Window{
 		wtCtx:      1,
 		wtAt:       time.Now(),
 		wtDown:     true,
 		wtPressure: 0.8,
-		wtSeenDown: true,
 	}
 	p, src := w.penPressure(true, 0.63, true, false)
 	if p == 0.63 || p == 0.8 {
@@ -110,7 +107,6 @@ func TestWintabBeforeContactIsIgnored(t *testing.T) {
 		wtAt:         now.Add(-100 * time.Millisecond),
 		wtDown:       true,
 		wtPressure:   0.8,
-		wtSeenDown:   true,
 		penContactAt: now,
 	}
 	p, src := w.penPressure(true, 0, false, true)
@@ -126,7 +122,6 @@ func TestWintabHoverClearsPressure(t *testing.T) {
 		wtCtx:      1,
 		wtDown:     true,
 		wtPressure: 0.8,
-		wtSeenDown: true,
 		strokeOn:   true,
 	}
 	raw := wtRawPacket{Valid: true}
@@ -140,15 +135,13 @@ func TestWintabHoverClearsPressure(t *testing.T) {
 	}
 }
 
-// WinTab 这一帧没有有效按下包时，当前 Pointer 事件的 Ink 压力必须优先，
-// 不能被上一支笔的 wtSeenDown/保持压力顶掉。
+// WinTab 这一帧没有有效按下包时，当前 Pointer 事件的 Ink 压力必须优先。
 func TestPenPrefersCurrentInkOverStaleWT(t *testing.T) {
 	w := Window{
 		wtCtx:      1,
 		wtAt:       time.Now(),
 		wtDown:     false,
 		wtPressure: 0,
-		wtSeenDown: true,
 	}
 	p, src := w.penPressure(true, 0.63, true, true)
 	if p != 0.63 || src != "Ink" {

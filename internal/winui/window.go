@@ -84,10 +84,8 @@ type Window struct {
 	wtPressure   float64
 	wtAt         time.Time
 	wtDown       bool
-	// wtSeenDown 记录 WinTab 是否真的送过带压力的按下包，只用于诊断。
-	// 压力本身不靠它保持：每个接触采样只接受当前包。
-	wtSeenDown bool
-	strokeOn   bool
+	// wtAt/wtDown/wtPressure 只反映 WinTab 的当前包；不参与跨帧保持。
+	strokeOn bool
 	// penContactAt 是当前接触开始的时间。WinTab 上一笔的最后一包可能还在
 	// 250ms 新鲜期内；只有采样时间不早于这次接触，才是这一笔的压力。
 	penContactAt time.Time
@@ -755,10 +753,6 @@ func (w *Window) applyWintab(raw wtRawPacket) {
 	} else {
 		w.wtPressure = 0
 	}
-	// 只有真的拿到过"按下 + 非零压力"，才认定这块板的 WinTab 压力可用。
-	if down && p > 0 {
-		w.wtSeenDown = true
-	}
 	// 前 20 个 WinTab 包记到 %TEMP%\sketchshot-wintab.log，用来确认驱动是否真的在发包
 	if w.wtLogs < 20 {
 		w.wtBuf = append(w.wtBuf, fmt.Sprintf("%.3f down=%v raw=%d/%d", p, down, raw.Buttons, raw.Pressure))
@@ -824,7 +818,6 @@ func (w *Window) resetPenPressureForMouse() {
 	w.wtDown = false
 	w.wtPressure = 0
 	w.wtAt = time.Time{}
-	w.wtSeenDown = false
 	w.penStrokeActive = false
 	w.penContactAt = time.Time{}
 }
