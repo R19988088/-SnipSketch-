@@ -157,7 +157,7 @@ func trayMenuWndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			y := int(int16(uint16(lparam >> 16)))
 			h := trayMenuMetrics()
 			idx := y / h.itemH
-			if idx < 0 || idx > 1 {
+			if idx < 0 || idx > 3 {
 				idx = -1
 			}
 			if idx != m.hover {
@@ -218,16 +218,23 @@ func openTrayMenu() {
 	sw, _, _ := pGetSystemMetrics.Call(0)
 	sh, _, _ := pGetSystemMetrics.Call(1)
 	x, y := int(pt.X), int(pt.Y)
+	// 贴边时向另一侧翻，别压在托盘图标上（否则点菜单会点到通知区域）
 	if x+met.w > int(sw) {
+		x = x - met.w
+	}
+	if x < 0 {
 		x = int(sw) - met.w
 	}
-	if y+met.itemH*2 > int(sh) {
-		y = int(sh) - met.itemH*2
+	if y+met.itemH*4 > int(sh) {
+		y = y - met.itemH*4 - int(4*met.scale)
+	}
+	if y < 0 {
+		y = int(sh) - met.itemH*4
 	}
 	hinst, _, _ := pGetModuleHandleW.Call(0)
 	hwnd, _, _ := pCreateWindowExW.Call(wsExTopmost|wsExToolWindow,
 		uintptr(unsafe.Pointer(trayUTF16(trayMenuClassName))), 0,
-		wsPopup, uintptr(x), uintptr(y), uintptr(met.w), uintptr(met.itemH*2), 0, 0, hinst, 0)
+		wsPopup, uintptr(x), uintptr(y), uintptr(met.w), uintptr(met.itemH*4), 0, 0, hinst, 0)
 	if hwnd == 0 {
 		trayLog("custom menu create failed")
 		return
@@ -246,10 +253,30 @@ func (m *trayMenu) click(idx int) {
 	}
 	if idx == 1 {
 		m.close()
+		openSaveFolder()
+		return
+	}
+	if idx == 2 {
+		m.close()
+		openSettings()
+		return
+	}
+	if idx == 3 {
+		m.close()
 		if trayInstance != nil {
 			pDestroyWindow.Call(trayInstance.hwnd)
 		}
 	}
+}
+
+// openSaveFolder 用资源管理器打开当前的保存目录。
+func openSaveFolder() {
+	dir := currentSaveDir()
+	os.MkdirAll(dir, 0o755)
+	pShellExecuteW.Call(0,
+		uintptr(unsafe.Pointer(trayUTF16("open"))),
+		uintptr(unsafe.Pointer(trayUTF16(dir))),
+		0, 0, 1) // SW_SHOWNORMAL
 }
 
 func (m *trayMenu) close() {
@@ -297,7 +324,7 @@ func paintTrayMenu(hwnd uintptr) {
 	}
 	// 两项之间细分隔线
 	sep, _, _ := pCreateSolidBrush.Call(mkColor(236, 237, 240))
-	sr := rect{10, int32(met.itemH), int32(w - 10), int32(met.itemH + 1)}
+	sr := rect{10, int32(met.itemH * 3), int32(w - 10), int32(met.itemH*3 + 1)}
 	pFillRect.Call(hdc, uintptr(unsafe.Pointer(&sr)), sep)
 	pDeleteObject.Call(sep)
 
@@ -310,7 +337,7 @@ func paintTrayMenu(hwnd uintptr) {
 	}
 	pSetBkMode.Call(hdc, 1)
 	pSetTextColor.Call(hdc, mkColor(28, 30, 34))
-	labels := []string{"截图", "退出"}
+	labels := []string{"截图", "打开作品目录", "设置", "退出"}
 	for i, s := range labels {
 		r := rect{int32(18 * met.scale), int32(i * met.itemH), int32(w - 8), int32((i + 1) * met.itemH)}
 		pDrawTextW.Call(hdc, uintptr(unsafe.Pointer(trayUTF16(s))), ^uintptr(0),

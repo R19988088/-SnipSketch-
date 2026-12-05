@@ -565,13 +565,7 @@ func (w *Window) setMessage(s string) {
 }
 
 func defaultSavePath() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = "."
-	}
-	dir := filepath.Join(home, "Pictures", "速写截图")
-	os.MkdirAll(dir, 0o755)
-	return filepath.Join(dir, "SketchShot_"+time.Now().Format("20060102_150405")+".png")
+	return saveFilePath()
 }
 
 func keyDown(vk uintptr) bool {

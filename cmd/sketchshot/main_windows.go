@@ -15,8 +15,9 @@ import (
 const helpText = `速写截图 SketchShot — 带压感的截图标注工具
 
 用法:
-  sketchshot            常驻托盘，单击图标直接截图，右键菜单“截图 / 退出”
+  sketchshot            常驻托盘，单击图标直接截图，右键菜单“截图 / 打开作品目录 / 设置 / 退出”
   sketchshot --screenshot 直接进入截图（不常驻托盘）
+  sketchshot --settings 打开设置页（截图保存目录）
   sketchshot --smoke    冒烟测试（窗口显示 0.9 秒后自动退出）
   sketchshot --selftest 渲染自检（不弹窗，生成两张 PNG）
   sketchshot --probe    压感诊断（WinTab 上下文 / 设备名 / 启动耗时，写入 docs\probe.txt）
@@ -33,7 +34,7 @@ const helpText = `速写截图 SketchShot — 带压感的截图标注工具
   Enter 完成并复制   Esc 取消（覆盖层立刻收起，复制/存盘在后台完成）
 
 输出:
-  自动复制到剪贴板，同时保存到 图片\速写截图\；托盘常驻时用气泡提示保存路径
+  自动复制到剪贴板，同时保存到 图片\速写截图\；右键菜单“设置”里可以换成别的目录
 `
 
 func main() {
@@ -91,6 +92,9 @@ func main() {
 				w.WinTabReady(), w.WinTabHandle(), w.WinTabMsg(), winui.WinTabDevice(), elapsed.Milliseconds())
 			os.WriteFile("docs/probe.txt", []byte(msg), 0o644)
 			w.CloseNow()
+			return
+		case "--settings":
+			winui.OpenSettings()
 			return
 		case "--smoke":
 			w, err := winui.NewWindow()

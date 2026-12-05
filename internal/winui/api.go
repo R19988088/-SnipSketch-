@@ -106,7 +106,15 @@ var (
 	pGlobalFree     = kernel32.NewProc("GlobalFree")
 	pGetTickCount64 = kernel32.NewProc("GetTickCount64")
 
-	pOleInitialize = ole32.NewProc("OleInitialize")
+	pOleInitialize    = ole32.NewProc("OleInitialize")
+	pOleUninitialize  = ole32.NewProc("OleUninitialize")
+	pCoCreateInstance = ole32.NewProc("CoCreateInstance")
+	pCoTaskMemFree    = ole32.NewProc("CoTaskMemFree")
+
+	pAdjustWindowRectEx   = user32.NewProc("AdjustWindowRectEx")
+	pSHBrowseForFolderW   = shell32.NewProc("SHBrowseForFolderW")
+	pSHGetPathFromIDListW = shell32.NewProc("SHGetPathFromIDListW")
+	pShellExecuteW        = shell32.NewProc("ShellExecuteW")
 )
 
 type point struct{ X, Y int32 }
