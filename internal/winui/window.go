@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -17,12 +18,20 @@ import (
 const (
 	className    = "SketchShotOverlayWindow"
 	wmAppPaint   = 0x8001 // WM_APP + 1：Run 启动时自绘一次，兜底系统不发 WM_PAINT 的情况
+	wmAppToast   = 0x8002 // WM_APP + 2：后台复制/保存完成后回主线程显示提示
 	wmSetFocus   = 0x0007
 	wmSetCursor  = 0x0020
 	wmActivate   = 0x0006
 	wmClose      = 0x0010
 	gwlpUserData = -21
 )
+
+// pendingOutputs 记录还在后台写剪贴板/存盘的任务。窗口消息循环退出前必须等它们写完，
+// 否则 --screenshot 模式下窗口一关进程就退，PNG 文件可能只落了一半。
+var pendingOutputs sync.WaitGroup
+
+// WaitPending 等待所有后台提交任务结束。
+func WaitPending() { pendingOutputs.Wait() }
 
 type paintStruct struct {
 	Hdc        uintptr
@@ -69,15 +78,26 @@ type Window struct {
 	wtDown        bool
 	toast         string
 	toastUntil    time.Time
-	timerID       uintptr
-	closed        bool
-	hInst         uintptr
+	// toastNext 是后台线程要回主线程显示的那句话；锁只保护这一个字段。
+	toastMu   sync.Mutex
+	toastNext string
+	// committing 防止连按回车重复提交。
+	committing bool
+	timerID    uintptr
+	closed     bool
+	hInst      uintptr
 }
 
 var (
 	activeWindow *Window
 	mainClosed   bool
+
+	// overlayClassOnce 保证覆盖层窗口类在一个进程里只注册一次（托盘模式会连开多次截图）。
+	overlayClassOnce sync.Once
+	overlayClassErr  error
 )
+
+const errClassAlreadyExists = syscall.Errno(1410) // ERROR_CLASS_ALREADY_EXISTS
 
 // NewWindow 抓屏、建窗口。
 func init() {
@@ -98,12 +118,13 @@ func NewWindow() (*Window, error) {
 
 	// 单例：上一次没退干净的覆盖窗口会挡住整个桌面，启动时先把它关掉，避免叠加。
 	// 旧实现固定 sleep 500ms，会把每次托盘截图都拖慢半秒；改成最多 300ms 的短轮询。
-	if old, _, _ := pFindWindowW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(className)))); old != 0 {
+	// FindWindowW 的第一个参数才是类名：之前把类名当成了窗口标题，这个兜底从来没生效过。
+	if old, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr(className))), 0); old != 0 {
 		tracef("closing stale overlay %v", old)
 		pPostMessageW.Call(old, wmClose, 0, 0)
 		for i := 0; i < 15; i++ {
 			time.Sleep(20 * time.Millisecond)
-			old, _, _ = pFindWindowW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(className))))
+			old, _, _ = pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr(className))), 0)
 			if old == 0 {
 				break
 			}
@@ -122,21 +143,8 @@ func NewWindow() (*Window, error) {
 	w.app.TextR = w.text
 	w.app.OnCancel = func() { w.close() }
 	w.app.OnDone = func(img *image.RGBA) { w.finish(img, true) }
-	w.app.OnCopy = func(img *image.RGBA) {
-		if err := CopyImageToClipboard(img); err != nil {
-			w.showToast("复制失败: " + err.Error())
-		} else {
-			w.showToast("已复制到剪贴板")
-		}
-	}
-	w.app.OnSave = func(img *image.RGBA) {
-		p := defaultSavePath()
-		if err := app.SavePNG(p, img); err != nil {
-			w.showToast("保存失败: " + err.Error())
-		} else {
-			w.showToast("已保存: " + p)
-		}
-	}
+	w.app.OnCopy = func(img *image.RGBA) { w.copyAsync(img) }
+	w.app.OnSave = func(img *image.RGBA) { w.saveAsync(img) }
 	w.app.OnPin = func(img *image.RGBA) {
 		// 贴图：把选区钉在光标处，主覆盖层随即关闭，但进程继续为贴图服务
 		CreatePin(img, int(w.app.Cursor.X)+w.vx, int(w.app.Cursor.Y)+w.vy)
@@ -146,17 +154,27 @@ func NewWindow() (*Window, error) {
 	// 注册窗口类
 	hInst, _, _ := pGetModuleHandleW.Call(0)
 	w.hInst = hInst
-	cursor, _, _ := pLoadCursorW.Call(0, idcCross)
-	wc := wndClassEx{
-		CbSize:        wndClassExSize,
-		Style:         0,
-		LpfnWndProc:   syscall.NewCallback(wndProc),
-		HInstance:     hInst,
-		HCursor:       cursor,
-		LpszClassName: utf16Ptr(className),
-	}
-	if r, _, err := pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
-		return nil, fmt.Errorf("RegisterClassExW 失败: %v", err)
+	// 托盘模式一个进程会连开多次截图，类只注册一次；
+	// 重复注册会拿到 ERROR_CLASS_ALREADY_EXISTS，第二次截图就起不来。
+	// NewCallback 也放进 Once 里，避免每次截图都占一个回调槽。
+	overlayClassOnce.Do(func() {
+		cursor, _, _ := pLoadCursorW.Call(0, idcCross)
+		wc := wndClassEx{
+			CbSize:        wndClassExSize,
+			Style:         0,
+			LpfnWndProc:   syscall.NewCallback(wndProc),
+			HInstance:     hInst,
+			HCursor:       cursor,
+			LpszClassName: utf16Ptr(className),
+		}
+		if r, _, err := pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
+			if e, ok := err.(syscall.Errno); !ok || e != errClassAlreadyExists {
+				overlayClassErr = fmt.Errorf("RegisterClassExW 失败: %v", err)
+			}
+		}
+	})
+	if overlayClassErr != nil {
+		return nil, overlayClassErr
 	}
 	tracef("stage class ok")
 	hwnd, _, err := pCreateWindowExW.Call(
@@ -255,6 +273,8 @@ func (w *Window) AutoClose(ms uintptr) {
 func (w *Window) Run() {
 	tracef("RUN enter")
 	defer tracef("RUN exit")
+	// 窗口关掉时后台可能还在写剪贴板/存盘，等它们写完再让进程退出
+	defer pendingOutputs.Wait()
 	// 先塞一条自绘消息：实测窗口有时收不到系统 WM_PAINT，屏幕会停在未初始化状态，
 	// 看起来就像卡死。PostMessage 不阻塞，不必像 UpdateWindow 那样等窗口过程。
 	r0, _, e0 := pPostMessageW.Call(w.hwnd, wmAppPaint, 0, 0)
@@ -419,24 +439,115 @@ func (w *Window) close() {
 	}
 }
 
+// finish 收起覆盖层，把复制/存盘交给后台线程。
+// 消息循环上只剩一次导出（4K 全屏约 30ms）；PNG 编码、DIB 打包和写盘（合计数百毫秒）
+// 全部挪走，回车不再等待，覆盖层当帧消失。
 func (w *Window) finish(img *image.RGBA, exit bool) {
-	copied := CopyImageToClipboard(img) == nil
-	p := defaultSavePath()
-	err := app.SavePNG(p, img)
-	switch {
-	case copied && err == nil:
-		w.showToast("已复制到剪贴板，并保存到 " + p)
-	case copied:
-		w.showToast("已复制到剪贴板（保存失败: " + err.Error() + "）")
-	case err == nil:
-		w.showToast("已保存到 " + p)
-	default:
-		w.showToast("复制与保存均失败: " + err.Error())
+	if w.committing {
+		return
 	}
+	w.committing = true
+	pendingOutputs.Add(1)
+	go func() {
+		defer pendingOutputs.Done()
+		msg, ok := commitShot(img)
+		tracef("commit done ok=%v toastMode=%v msg=%q", ok, trayNotifyHWND.Load() != 0, msg)
+		if trayNotifyHWND.Load() == 0 {
+			// --screenshot 模式窗口一关进程就退，只把失败弹出来
+			if !ok {
+				messageBox("速写截图", msg)
+			}
+			return
+		}
+		if ok {
+			msg = "已复制到剪贴板，已保存"
+		}
+		showResultToast(msg, ok)
+	}()
 	if exit {
-		// 留 1.1 秒让用户看到提示，再退出
-		w.timerID, _, _ = pSetTimer.Call(w.hwnd, 0, 1100, 0)
+		// 投 WM_CLOSE 而不是就地销毁：当前这条键盘/指针消息先跑完，窗口再按正常流程收尾。
+		pPostMessageW.Call(w.hwnd, wmClose, 0, 0)
 	}
+}
+
+// commitShot 先写 CF_DIB（30ms 级，回车后马上能粘贴），再把同一份 PNG 补进剪贴板并落盘。
+// PNG 只编码一次，剪贴板与文件共用。
+func commitShot(img *image.RGBA) (string, bool) {
+	clipErr := SetClipboardDIB(img)
+	pngData, pngErr := EncodePNG(img)
+	if clipErr != nil && pngErr == nil {
+		// DIB 没写进去（剪贴板被别的程序占着）时，退回 PNG 单独写一次
+		clipErr = CopyPNGToClipboard(pngData, img)
+	}
+	if clipErr == nil && pngErr == nil {
+		AppendClipboardPNG(pngData)
+	}
+
+	p := defaultSavePath()
+	var saveErr error
+	if pngErr != nil {
+		saveErr = pngErr
+	} else {
+		saveErr = os.WriteFile(p, pngData, 0o644)
+	}
+	switch {
+	case clipErr == nil && saveErr == nil:
+		return "已复制到剪贴板，并保存到 " + p, true
+	case clipErr == nil:
+		return "已复制到剪贴板（保存失败: " + saveErr.Error() + "）", false
+	case saveErr == nil:
+		return "已保存到 " + p + "（复制失败: " + clipErr.Error() + "）", false
+	default:
+		return "复制与保存均失败: " + clipErr.Error(), false
+	}
+}
+
+// copyAsync 复制按钮/Ctrl+C：剪贴板在后台写，窗口保持可交互，写完再把提示投回主线程。
+func (w *Window) copyAsync(img *image.RGBA) {
+	pendingOutputs.Add(1)
+	go func() {
+		defer pendingOutputs.Done()
+		err := SetClipboardDIB(img)
+		if err == nil {
+			if data, encErr := EncodePNG(img); encErr == nil {
+				AppendClipboardPNG(data)
+			}
+		}
+		if err != nil {
+			w.postToast("复制失败: " + err.Error())
+			return
+		}
+		w.postToast("已复制到剪贴板")
+	}()
+}
+
+// saveAsync 保存按钮/Ctrl+S：编码与写盘都放后台。
+func (w *Window) saveAsync(img *image.RGBA) {
+	pendingOutputs.Add(1)
+	go func() {
+		defer pendingOutputs.Done()
+		p := defaultSavePath()
+		data, err := EncodePNG(img)
+		if err == nil {
+			err = os.WriteFile(p, data, 0o644)
+		}
+		if err != nil {
+			w.postToast("保存失败: " + err.Error())
+			return
+		}
+		w.postToast("已保存: " + p)
+	}()
+}
+
+// postToast 把后台线程的提示送回窗口线程；窗口已经销毁时 PostMessage 失败即可，不补显示。
+func (w *Window) postToast(msg string) {
+	if w.hwnd == 0 {
+		return
+	}
+	w.toastMu.Lock()
+	w.toastNext = msg
+	w.toastMu.Unlock()
+	pPostMessageW.Call(w.hwnd, wmAppToast, 0, 0)
 }
 
 func (w *Window) showToast(s string) {
@@ -500,6 +611,16 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		}
 		w.app.InvalidateAll()
 		w.refresh()
+		return 0
+
+	case wmAppToast:
+		w.toastMu.Lock()
+		msg := w.toastNext
+		w.toastNext = ""
+		w.toastMu.Unlock()
+		if msg != "" {
+			w.showToast(msg)
+		}
 		return 0
 
 	case wmPaint:
@@ -801,12 +922,7 @@ func (w *Window) handleKey(vk uint32, lParam uintptr) bool {
 			w.invalidate()
 			return true
 		case 0x43: // Ctrl+C
-			w.app.Export()
-			if err := CopyImageToClipboard(w.app.Export()); err != nil {
-				w.showToast("复制失败: " + err.Error())
-			} else {
-				w.showToast("已复制到剪贴板")
-			}
+			w.app.OnCopy(w.app.Export())
 			return true
 		case 0x53: // Ctrl+S
 			w.app.OnSave(w.app.Export())

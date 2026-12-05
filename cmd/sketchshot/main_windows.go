@@ -30,10 +30,10 @@ const helpText = `速写截图 SketchShot — 带压感的截图标注工具
   Ctrl+Z 撤销   Ctrl+Shift+Z / Ctrl+Y 重做
   [ ] 调整笔宽
   网点工具：左右拖动工具条里的“密”数值，已画的同图样网点会按原笔迹重放
-  Enter 完成并复制   Esc 取消
+  Enter 完成并复制   Esc 取消（覆盖层立刻收起，复制/存盘在后台完成）
 
 输出:
-  自动复制到剪贴板，同时保存到 图片\速写截图\
+  自动复制到剪贴板，同时保存到 图片\速写截图\；托盘常驻时用气泡提示保存路径
 `
 
 func main() {
@@ -109,6 +109,8 @@ func main() {
 			fmt.Fprintln(os.Stderr, "托盘启动失败:", err)
 			os.Exit(1)
 		}
+		// 托盘退出时可能还有一次回车提交在后台写盘，等它写完再结束进程
+		winui.WaitPending()
 		return
 	}
 	w, err := winui.NewWindow()

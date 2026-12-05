@@ -8,3 +8,14 @@
 
 # 说明：docs 下的 sample-*.png 是 README 用的示例图，保留；selftest 抓图不入库
 docs/selftest-*.png
+
+# 调试/比对截图（docs 下 probe、toolbar、tray-menu、picsss 前缀都是临时验证图）
+docs/probe-*.png
+docs/picsss-*.png
+docs/toolbar-*.png
+docs/tray-menu*.png
+
+# picSSS 参考源码与打包压缩包
+/.picsss/
+/*.zip
+/release/*.zip

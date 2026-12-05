@@ -78,7 +78,8 @@ BitBlt 抓屏 ──► core.Image（虚拟桌面，物理像素）
 | 指针与压感 | `winui/window.go`：`WM_POINTER` + `GetPointerPenInfo`；`winui/wintab.go`：`WTOpenW` + `WT_PACKET` | 需要输出 `(x, y, pressure, isPen)`；WinTab 只补压力，坐标由 Ink 或鼠标给 |
 | 文字渲染 | `winui/text.go`：GDI `TextOutW` 到 DIB | 实现 `core.TextRenderer` |
 | 文字输入 | `winui/textinput.go`：原生 `EDIT` 子类化 | 必须支持输入法 |
-| 剪贴板 | `winui/clipboard.go`：PNG + `CF_DIB` | macOS 对应 `NSPasteboard` |
+| 剪贴板 | `winui/clipboard.go`：`CF_DIB`（自底向上行序）+ PNG | 先写 DIB 让粘贴立刻可用，再按私有标记补 PNG；macOS 对应 `NSPasteboard` |
+| 结果提示 | `winui/toast.go`：独立线程自绘胶囊窗（Per-Monitor V2） | 回车收起覆盖层后贴光标显示 1.4 秒，不抢焦点、鼠标穿透 |
 | 贴图 | `winui/pin.go`：独立置顶小窗口 | 拖动移动，双击/右键关闭；主覆盖层关闭后进程继续服务贴图 |
 | 定时退出 | `winui/window.go`：`SetTimer` | 仅冒烟测试使用 |
 

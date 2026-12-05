@@ -78,6 +78,9 @@ var (
 	shotRunning   atomic.Bool
 	lastTrayShot  atomic.Int64
 	trayClassName = "SketchShotTrayWnd"
+	// trayNotifyHWND 非 0 表示当前进程带托盘（RunTray 里写入）。
+	// 回车提交在后台完成，靠它区分「托盘模式」与 --screenshot 模式的结果反馈方式。
+	trayNotifyHWND atomic.Uintptr
 )
 
 func trayUTF16(s string) *uint16 {
@@ -336,18 +339,22 @@ func tryTrayShot() {
 
 func startScreenshot() {
 	if !shotRunning.CompareAndSwap(false, true) {
+		trayLog("shot skipped: running=%v", shotRunning.Load())
 		return
 	}
 	go func() {
 		// 截图覆盖层是独立顶层窗口，必须固定在自己的 OS 线程上跑消息循环。
 		runtime.LockOSThread()
 		defer shotRunning.Store(false)
+		t0 := time.Now()
 		w, err := NewWindow()
+		trayLog("shot window err=%v in %v", err, time.Since(t0).Round(time.Millisecond))
 		if err != nil {
 			messageBox("速写截图", "启动截图失败："+err.Error())
 			return
 		}
 		w.Run()
+		trayLog("shot done")
 	}()
 }
 
@@ -361,6 +368,9 @@ func RunTray() error {
 	runtime.LockOSThread()
 
 	// 单实例：已有托盘进程时直接退出，避免任务栏出现多个图标。
+	// CreateMutexW 新建对象时不会把 last error 归零，只会保留线程上一次的错误码
+	// （实测常见 183 = ERROR_ALREADY_EXISTS），所以先显式清零再判断。
+	pSetLastError.Call(0)
 	mutex, _, lastErr := pCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(trayUTF16("SketchShotTraySingleton"))))
 	if mutex != 0 {
 		defer pCloseHandle.Call(mutex)
@@ -420,6 +430,8 @@ func RunTray() error {
 		return fmt.Errorf("添加托盘图标失败: %v", err)
 	}
 	defer t.removeIcon()
+	trayNotifyHWND.Store(hwnd)
+	defer trayNotifyHWND.Store(0)
 
 	var m msg
 	for {
