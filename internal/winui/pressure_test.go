@@ -111,6 +111,23 @@ func TestNoContactDoesNotAcceptPressure(t *testing.T) {
 	}
 }
 
+// 上一笔的 WinTab 包可能还在 250ms 新鲜期内；本次接触开始前的包不能算当前压力。
+func TestWintabBeforeContactIsIgnored(t *testing.T) {
+	now := time.Now()
+	w := Window{
+		wtCtx:        1,
+		wtAt:         now.Add(-100 * time.Millisecond),
+		wtDown:       true,
+		wtPressure:   0.8,
+		wtSeenDown:   true,
+		penContactAt: now,
+	}
+	p, src := w.penPressure(true, 0, false, true)
+	if p == 0.8 {
+		t.Fatalf("本次接触开始前的 WT 包不能当成当前压力（来源 %s）", src)
+	}
+}
+
 // WinTab 悬停包（down=0）必须把上一包的 down/pressure 一起清掉，
 // 不能因为笔画还没结束就继续认为笔尖在接触。
 func TestWintabHoverClearsPressure(t *testing.T) {

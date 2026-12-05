@@ -94,6 +94,9 @@ type Window struct {
 	penLast  float64
 	penHas   bool
 	strokeOn bool
+	// penContactAt 是当前接触开始的时间。WinTab 上一笔的最后一包可能还在
+	// 250ms 新鲜期内；只有采样时间不早于这次接触，才是这一笔的压力。
+	penContactAt time.Time
 	// penStrokeActive 表示当前这笔已经确认是数位板（而不是鼠标）。
 	// 有些 Wacom 在 Windows Ink 关闭时把笔发成 PT_MOUSE，只能靠 WinTab 的
 	// 按下包把它认回来；整笔都要沿用这个判定，不能只在按下那一帧认。
@@ -809,7 +812,9 @@ func (w *Window) penPressure(pen bool, ink float64, inkOK bool, contact bool) (f
 		if !w.wtFresh() {
 			w.pollWintab()
 		}
-		if w.wtFresh() && w.wtDown && w.wtPressure > 0 {
+		// wtAt 早于本次接触开始的包属于上一笔（或悬停），不能拿它的压力。
+		wtCurrent := w.penContactAt.IsZero() || !w.wtAt.Before(w.penContactAt)
+		if w.wtFresh() && wtCurrent && w.wtDown && w.wtPressure > 0 {
 			w.penLast, w.penHas = w.wtPressure, true
 			return w.wtPressure, "WT"
 		}
@@ -836,6 +841,7 @@ func (w *Window) resetPenPressureForMouse() {
 	w.penHas = false
 	w.penLast = 0
 	w.penStrokeActive = false
+	w.penContactAt = time.Time{}
 }
 
 // wintabPenContact 判断 WinTab 这一帧是否真的有一支笔压着。
@@ -912,6 +918,7 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	if message == wmPointerDown {
 		if isPen {
 			w.penStrokeActive = true
+			w.penContactAt = time.Now()
 		} else {
 			w.penStrokeActive = false
 			if !w.strokeOn {
@@ -1008,7 +1015,9 @@ func (w *Window) handleMouse(message, lParam uintptr) { // 笔事件与鼠标事
 		// 但笔自己的 pointer down 还在进行时，成对的鼠标消息不能反过来清掉笔压。
 		if !w.pointerDown && !w.strokeOn {
 			penInput = w.wintabPenContact()
-			if !penInput {
+			if penInput {
+				w.penContactAt = time.Now()
+			} else {
 				w.resetPenPressureForMouse()
 			}
 		}
