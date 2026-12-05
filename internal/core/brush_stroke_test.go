@@ -80,3 +80,57 @@ func TestNormalStrokeStaysContinuous(t *testing.T) {
 		}
 	}
 }
+
+// 压力一路升上去，笔径只能跟着变粗：中间不能因为两级压力地板叠加而回落。
+func TestStrokeDiameterRisesWithPressure(t *testing.T) {
+	m := NewMask(700, 120)
+	s := NewStroke(m, NewImage(700, 120), 0, 0, BrushInk, RGBA(0, 0, 0, 255), 30, DefaultPressureSettings(), 3)
+	s.Begin(Pt{10, 60}, 0.02, 0)
+	prev := s.LastDiameter()
+	for i := 1; i <= 40; i++ {
+		p := 0.02 + 0.9*float64(i)/40
+		s.Move(Pt{10 + float64(i)*15, 60}, p, int64(i))
+		d := s.LastDiameter()
+		if d < prev-0.6 {
+			t.Fatalf("压力升到 %.2f 时笔径回落: %.2f < %.2f", p, d, prev)
+		}
+		prev = d
+	}
+	if prev < 18 {
+		t.Fatalf("接近满压时笔径只有 %.2f，压力没有真正生效", prev)
+	}
+}
+
+// 压力不变、笔在移动时，笔径必须稳：不允许中间突然变细再变粗。
+func TestStrokeDiameterStableAtConstantPressure(t *testing.T) {
+	m := NewMask(700, 120)
+	s := NewStroke(m, NewImage(700, 120), 0, 0, BrushInk, RGBA(0, 0, 0, 255), 30, DefaultPressureSettings(), 5)
+	s.Begin(Pt{10, 60}, 0.5, 0)
+	minD, maxD := 1e9, 0.0
+	for i := 1; i <= 40; i++ {
+		s.Move(Pt{10 + float64(i)*15, 60}, 0.5, int64(i))
+		if i < 10 {
+			continue // 前几拍是滤波器从起笔值收敛的过程
+		}
+		d := s.LastDiameter()
+		if d < minD {
+			minD = d
+		}
+		if d > maxD {
+			maxD = d
+		}
+	}
+	if maxD-minD > 0.6 {
+		t.Fatalf("恒定压力下笔径在 %.2f~%.2f 之间抖动", minD, maxD)
+	}
+}
+
+// 20% 压力不能被两道地板吞成 1px：这是"压力不稳 / 压力无效"的核心回归点。
+func TestModeratePressureIsNotSwallowed(t *testing.T) {
+	m := NewMask(120, 120)
+	s := NewStroke(m, NewImage(120, 120), 0, 0, BrushInk, RGBA(0, 0, 0, 255), 30, DefaultPressureSettings(), 9)
+	s.Begin(Pt{60, 60}, 0.2, 0)
+	if d := s.LastDiameter(); d < 1.8 {
+		t.Fatalf("30px 笔在 20%% 压力下只有 %.2fpx", d)
+	}
+}
