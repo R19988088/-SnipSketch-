@@ -85,6 +85,9 @@ type Window struct {
 	wtPressure   float64
 	wtAt         time.Time
 	wtDown       bool
+	// wtNear 是 WinTab 的 proximity：笔悬停在板面上方就已经为真，
+	// 不依赖按下包或压力。用它认笔，不能用“等到有压力再说”。
+	wtNear bool
 	// wtAt/wtDown/wtPressure 只反映 WinTab 的当前包；不参与跨帧保持。
 	strokeOn bool
 	// penContactAt 是当前接触开始的时间。WinTab 上一笔的最后一包可能还在
@@ -739,6 +742,9 @@ func (w *Window) applyWintab(raw wtRawPacket) {
 	// 不能再用 raw.Buttons&1：实测 Buttons 字段里放的是时间戳（11151609），
 	// 取最低位等于每帧抛硬币，wtDown 会跟着乱跳。
 	down := raw.Words[7]&1 != 0
+	// w0 的第 0 位是 WinTab 的 proximity：笔悬停时为 1，离开板面为 0。
+	// 它比按下位和压力都早，笔还没接触就能认出来。
+	near := raw.Words[0]&1 != 0
 	// 原始包采样：驱动到底发的是什么字段，只有看原始值才能定。
 	if traceOn && (w.wtRawLogs < 500 || (down && w.wtRawLogs < 900)) {
 		tracef("WTBUF #%d %v", w.wtRawLogs, raw.Words[:16])
@@ -749,6 +755,7 @@ func (w *Window) applyWintab(raw wtRawPacket) {
 	// 程序还认为在接触，后续事件就会把上一笔的压力当成当前压力。
 	w.wtAt = time.Now()
 	w.wtDown = down
+	w.wtNear = near
 	if down {
 		w.wtPressure = p
 	} else {
@@ -819,6 +826,7 @@ func (w *Window) resetPenPressureForMouse() {
 	w.wtDown = false
 	w.wtPressure = 0
 	w.wtAt = time.Time{}
+	w.wtNear = false
 	w.penStrokeActive = false
 	w.penContactAt = time.Time{}
 }
@@ -834,6 +842,16 @@ func (w *Window) wintabPenContact() bool {
 		w.pollWintab()
 	}
 	return w.wtFresh() && w.wtDown && w.wtPressure > 0
+}
+
+// wintabPenNear 判断笔是否已经进入板面 proximity。
+// Wacom 在笔尖还没压下时就会持续发悬停包，状态位已经能认出是笔；
+// 按下那一帧即使按下包/压力还没到，也不需要先按鼠标 100% 起笔。
+func (w *Window) wintabPenNear() bool {
+	if w.wtCtx == 0 || !w.wtFresh() {
+		return false
+	}
+	return w.wtNear
 }
 
 // firstDabPressure 给每一笔的第一针定压：数位板固定 0.01，鼠标/触摸固定 100%。
@@ -905,9 +923,10 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 		w.pollWintab()
 	}
 	wtContact := w.wintabPenContact()
-	if !isPen && wtContact && (message == wmPointerDown || (pointerContact && w.penStrokeActive)) {
-		// 少数 Wacom 驱动在 Ink 关闭时把笔报成 PT_MOUSE；WinTab 当前确有
-		// 带压按下包、或 PointerFlags 说在接触，就把它认回笔。
+	wtNear := w.wintabPenNear()
+	if !isPen && (wtContact || wtNear) && (message == wmPointerDown || (pointerContact && w.penStrokeActive)) {
+		// 少数 Wacom 驱动在 Ink 关闭时把笔报成 PT_MOUSE。笔悬停时 WinTab
+		// proximity 已经为真，按下这一帧直接认笔，不等到压力包才切成笔。
 		isPen = true
 	}
 	if message == wmPointerDown {
@@ -1012,7 +1031,7 @@ func (w *Window) handleMouse(message, lParam uintptr) {
 		// 鼠标兜底路径也要切断上一支笔的旧压力，避免切换设备后沿用旧笔压。
 		// 但笔自己的 pointer down 还在进行时，成对的鼠标消息不能反过来清掉笔压。
 		if !w.pointerDown && !w.strokeOn {
-			penInput = w.wintabPenContact()
+			penInput = w.wintabPenContact() || w.wintabPenNear()
 			if penInput {
 				w.penContactAt = time.Now()
 			} else {

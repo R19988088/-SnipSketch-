@@ -224,29 +224,21 @@ func wtLatestPacket(ctx uintptr) wtRawPacket {
 	return wtDecodePacket(&buf[0])
 }
 
-// wtReadPacket 读 WinTab 包，返回最新那一包的原始字段。
-// 排空最近几个包：一次下笔会在队列里堆好几包，每个 WT 消息只对应其中一个，
-// 只读消息自带的那一个会落后在悬停包上。次数必须很小——WTPacket 单次约 0.4ms，
-// 排 32 个会让每条 WT 消息卡 12ms，笔迹直接拖不动。
+// wtReadPacket 读 WinTab 包。每个 WT 消息对应驱动队列里的一个包，必须按消息
+// 自带的 serial 读那一个；先排空 4 包再只取最后一包会跳过中间的压力采样，
+// 起笔时压力从 0 直接跳到高值，看起来就是偶尔一次压力失控。
 func wtReadPacket(ctx, serial uintptr) wtRawPacket {
 	if ctx == 0 {
 		return wtRawPacket{}
 	}
 	var buf [256]byte
-	var best wtRawPacket
-	got := false
-	for i := 0; i < 4; i++ {
-		r, _, _ := pWTPacket.Call(ctx, 0, uintptr(unsafe.Pointer(&buf[0])))
-		if r == 0 {
-			break
+	if serial != 0 {
+		r, _, _ := pWTPacket.Call(ctx, serial, uintptr(unsafe.Pointer(&buf[0])))
+		if r != 0 {
+			return wtDecodePacket(&buf[0])
 		}
-		best = wtDecodePacket(&buf[0])
-		got = true
 	}
-	if got {
-		return best
-	}
-	r, _, _ := pWTPacket.Call(ctx, serial, uintptr(unsafe.Pointer(&buf[0])))
+	r, _, _ := pWTPacket.Call(ctx, 0, uintptr(unsafe.Pointer(&buf[0])))
 	if r == 0 {
 		return wtRawPacket{}
 	}
