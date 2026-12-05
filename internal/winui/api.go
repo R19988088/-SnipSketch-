@@ -203,6 +203,10 @@ const (
 	penMaskTiltX    = 0x00000004
 	penMaskTiltY    = 0x00000008
 
+	// POINTER_INFO.PointerFlags：INCONTACT 表示笔尖/触点确实压在表面上。
+	// 悬停只有 INRANGE，没有 INCONTACT；悬停包不能取压，更不能写入笔画。
+	pointerFlagInContact = 0x00000004
+
 	wmDestroy       = 0x0002
 	wmSize          = 0x0005
 	wmPaint         = 0x000F

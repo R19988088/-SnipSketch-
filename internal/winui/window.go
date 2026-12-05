@@ -748,14 +748,16 @@ func (w *Window) applyWintab(raw wtRawPacket) {
 		tracef("WTBUF #%d %v", w.wtRawLogs, raw.Words[:16])
 		w.wtRawLogs++
 	}
-	// 笔画进行中收到 0 压包，多半是悬停噪声（真抬笔会先来 PointerUp）。
-	// 直接丢掉，保持上一次压力，避免笔画中途忽然细成一条线。
-	if w.strokeOn && p <= 0.004 {
-		return
-	}
-	w.wtPressure = p
+	// 每一包都更新接触状态：悬停包 down=0，必须把 wtDown 和 wtPressure 一起清掉。
+	// 旧逻辑在 strokeOn 时丢掉 0 压包、保留上一包压力，结果笔已经离开板面，
+	// 程序还认为在接触，后续事件就会把上一笔的压力当成当前压力。
 	w.wtAt = time.Now()
 	w.wtDown = down
+	if down {
+		w.wtPressure = p
+	} else {
+		w.wtPressure = 0
+	}
 	// 只有真的拿到过"按下 + 非零压力"，才认定这块板的 WinTab 压力可用。
 	if down && p > 0 {
 		w.wtSeenDown = true
@@ -788,56 +790,39 @@ func (w *Window) pollWintab() bool {
 // penPressure 是整条压感链路唯一的取压入口：所有工具、所有事件都从这里拿 0..1。
 //
 // 规则，从硬到软：
-//  1. WinTab 可用（送过带压的按下包）→ 只认 WinTab，绝不和 Ink 混用；
-//  2. WinTab 断流 → 先主动读一次队列，仍没有就保持上一次压力；
-//  3. WinTab 从没送过按下包（驱动不支持 / 没设备）→ 用 Ink 的压力；
-//  4. 都没有 → 笔 0.05 起笔；鼠标恒为 100%。
-func (w *Window) penPressure(pen bool, ink float64, inkOK bool) (float64, string) {
+//  1. 笔尖没有接触表面 → 任何来源的压力都不接受，返回中性值，也不写 penLast；
+//  2. 接触中，WinTab 有当前按下包 → 只认 WinTab；
+//  3. 接触中，WinTab 没有当前包 → 用当前 Pointer 事件的 Ink 压力；
+//  4. 接触中，两路都没当前值 → 保持本笔接触期间的上一次压力；
+//  5. 都没有 → 0.05；鼠标恒为 100%。
+func (w *Window) penPressure(pen bool, ink float64, inkOK bool, contact bool) (float64, string) {
 	if !pen {
-		// 鼠标没有压感，绘制一律 100%。不能沿用 WinTab 的上一包压力：
-		// 笔刚离开/悬停时 wtDown、wtPressure 可能还是旧值，会让随后鼠标笔画莫名变细。
+		// 鼠标没有压感，绘制一律 100%。不能沿用 WinTab 的上一包压力。
 		return 1, "鼠标"
+	}
+	if !contact {
+		// 悬停不是输入。这里直接不接受，不更新 penLast/wtPressure，
+		// 下一笔真正落笔时就不会把上一笔的尾巴带进去。
+		return 0.05, "未接触"
 	}
 	if w.wtCtx != 0 {
 		if !w.wtFresh() {
 			w.pollWintab()
 		}
-		if w.wtFresh() && (w.wtDown || w.strokeOn) && w.wtPressure > 0 {
+		if w.wtFresh() && w.wtDown && w.wtPressure > 0 {
 			w.penLast, w.penHas = w.wtPressure, true
 			return w.wtPressure, "WT"
 		}
 	}
-	// WinTab 这一帧没有有效按下包时，优先用当前 Pointer 事件自带的 Ink 压力。
-	// 鼠标刚用完、或笔的第一帧 WT 包还没到时，旧实现会先走 wtSeenDown 的"保持"，
-	// 把上一笔的压力沿用过来，表现就像切换数位板后没压感。
+	// 接触中但 WinTab 这一帧没有有效按下包时，优先用当前 Pointer 事件的 Ink 压力。
 	if inkOK && ink > 0 {
 		w.penLast, w.penHas = ink, true
 		return ink, "Ink"
 	}
-	if w.wtCtx != 0 && w.wtSeenDown {
-		if w.penHas && w.penLast > 0 {
-			return w.penLast, "WT·保持"
-		}
-		return w.wtPressure, "WT·待包"
-	}
 	if w.penHas && w.penLast > 0 {
 		return w.penLast, "保持"
 	}
-	if w.wtCtx != 0 {
-		return 0.05, "WT·无包"
-	}
-	return 1, "无压"
-}
-
-// resetPenPressureForNewStroke 在每一笔数位板按下时清掉上一笔的取压缓存。
-// 第一针固定 0.01，但第一帧 WinTab/Ink 都可能还没到；如果沿用上一笔的
-// penLast/wtPressure，就会把上一笔的压力错误记进新笔画。
-func (w *Window) resetPenPressureForNewStroke() {
-	w.penHas = false
-	w.penLast = 0
-	w.wtDown = false
-	w.wtPressure = 0
-	w.wtAt = time.Time{}
+	return 0.05, "无当前压力"
 }
 
 // resetPenPressureForMouse 在鼠标/触摸真正按下时丢掉上一支笔的取压状态。
@@ -917,19 +902,15 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 		}
 	}
 	isPen := pointerIsPen(pi.PointerType, penOK != 0)
-	if !isPen && (message == wmPointerDown || w.strokeOn) && w.wintabPenContact() {
-		// 少数 Wacom 驱动在 Ink 关闭时把笔报成 PT_MOUSE；WinTab 有带压按下包
-		// 就把它认回笔，否则走鼠标分支会把整笔压成 100%。
+	pointerContact := pi.PointerFlags&pointerFlagInContact != 0
+	wtContact := w.wintabPenContact()
+	if !isPen && wtContact && (message == wmPointerDown || pointerContact) {
+		// 少数 Wacom 驱动在 Ink 关闭时把笔报成 PT_MOUSE；WinTab 当前确有
+		// 带压按下包、或 PointerFlags 说在接触，就把它认回笔。
 		isPen = true
-		if w.strokeOn {
-			// 已经开笔后才认出是笔：从这一帧起整笔都按笔走，抬笔也不会被
-			// 鼠标分支压成满压。
-			w.penStrokeActive = true
-		}
 	}
 	if message == wmPointerDown {
 		if isPen {
-			w.resetPenPressureForNewStroke()
 			w.penStrokeActive = true
 		} else {
 			w.penStrokeActive = false
@@ -943,17 +924,24 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 		// 仍报鼠标，也必须继续按笔处理，否则抬笔会被压成满压。
 		isPen = true
 	}
+	// 接触判定只认系统 PointerFlags：INCONTACT 是“笔尖确实压在表面上”。
+	// 按下/抬起属于接触的起点和终点。不能拿 WinTab 的旧 down 包来补接触状态，
+	// 否则抬笔后 250ms 内的悬停仍会被当成接触，把上一笔压力继续接受进来。
+	contact := pointerContact || message == wmPointerDown || message == wmPointerUp
+	if message == wmPointerUpdate && !contact {
+		// 不接触的移动包根本不进入取压和笔画。这样悬停不会刷新 penLast，
+		// 也不会把上一笔的压力/坐标带进下一笔。
+		return true
+	}
 	// 落笔这一帧就要把"正在笔画"标上：驱动常常晚一帧才给按下包，
 	// 不提前标，首帧只能拿到兜底压力，起笔就有一个细头。
 	if message == wmPointerDown {
 		w.strokeOn = true
 	}
-	// 取压只有这一处：WinTab 优先、断流保持、没 WT 才用 Ink。
-	pressure, src := w.penPressure(isPen, ink, hasPressure)
+	// 取压只有这一处：接触中 WinTab 优先、断流保持本笔接触压力、没 WT 才用 Ink。
+	pressure, src := w.penPressure(isPen, ink, hasPressure, contact)
 	pressure = firstDabPressure(isPen, message, pressure)
-	if isPen && message == wmPointerDown {
-		// firstDabPressure 的值也要成为这一笔的初始保持值，后续帧断流时
-		// 才不会回落到上一笔的 penLast。
+	if isPen && message == wmPointerDown && contact {
 		w.penLast = pressure
 		w.penHas = true
 	}
@@ -961,7 +949,6 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	// 只有"接触/按下/抬笔"的指针事件才参与鼠标消息去重。
 	// 笔悬停、鼠标悬停都会持续发 WM_POINTERUPDATE；如果连悬停也刷新 lastPointerAt，
 	// 鼠标消息会被 80ms 去重永久压掉，表现就是笔碰过以后鼠标点不中画笔、也拖不动尺寸。
-	contact := message == wmPointerDown || message == wmPointerUp || w.strokeOn
 	w.notePointerActivity(contact)
 	// 所有指针事件都记，pointerType 能区分笔(3)/触摸(2)/鼠标(4)
 	// 判断输入类型以 PointerType 为准，pen 信息只用于取压。
@@ -1021,9 +1008,7 @@ func (w *Window) handleMouse(message, lParam uintptr) { // 笔事件与鼠标事
 		// 但笔自己的 pointer down 还在进行时，成对的鼠标消息不能反过来清掉笔压。
 		if !w.pointerDown && !w.strokeOn {
 			penInput = w.wintabPenContact()
-			if penInput {
-				w.resetPenPressureForNewStroke()
-			} else {
+			if !penInput {
 				w.resetPenPressureForMouse()
 			}
 		}
@@ -1032,7 +1017,8 @@ func (w *Window) handleMouse(message, lParam uintptr) { // 笔事件与鼠标事
 	} else if message == wmMouseMove || message == wmLButtonUp {
 		penInput = w.penStrokeActive
 	}
-	pressure, src := w.penPressure(penInput, 1, false)
+	contact := message == wmLButtonDown || w.strokeOn
+	pressure, src := w.penPressure(penInput, 1, false, contact)
 	if message == wmLButtonDown {
 		pressure = firstDabPressure(penInput, wmPointerDown, pressure)
 		if penInput {

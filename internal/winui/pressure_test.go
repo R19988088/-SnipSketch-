@@ -16,7 +16,7 @@ func TestMousePressureIsAlwaysFull(t *testing.T) {
 		penLast:    0.2,
 		strokeOn:   true,
 	}
-	p, src := w.penPressure(false, 1, false)
+	p, src := w.penPressure(false, 1, false, true)
 	if p != 1 {
 		t.Fatalf("鼠标压力应为 1，得到 %v（来源 %s）", p, src)
 	}
@@ -88,8 +88,8 @@ func TestMouseContactResetsPenPressure(t *testing.T) {
 	}
 }
 
-// 每一笔按下都要清掉上一笔的取压缓存，否则第二笔第一帧断流时会沿用旧压力。
-func TestNewStrokeResetsPreviousPressure(t *testing.T) {
+// 不接触时任何压力来源都不能写入当前压力；悬停包只允许被忽略。
+func TestNoContactDoesNotAcceptPressure(t *testing.T) {
 	w := Window{
 		wtCtx:      1,
 		wtAt:       time.Now(),
@@ -97,15 +97,38 @@ func TestNewStrokeResetsPreviousPressure(t *testing.T) {
 		wtPressure: 0.8,
 		wtSeenDown: true,
 		penHas:     true,
-		penLast:    0.8,
+		penLast:    0.2,
 	}
-	w.resetPenPressureForNewStroke()
-	if w.wtDown || w.wtPressure != 0 || w.penHas || w.penLast != 0 {
-		t.Fatalf("新笔画仍留下上一笔压力: down=%v pressure=%v has=%v last=%v",
-			w.wtDown, w.wtPressure, w.penHas, w.penLast)
+	p, src := w.penPressure(true, 0.63, true, false)
+	if p == 0.63 || p == 0.8 {
+		t.Fatalf("未接触时不能接受压力，得到 %v（来源 %s）", p, src)
 	}
-	if !w.wtAt.IsZero() {
-		t.Fatal("新笔画应让旧的 WT 采样时间失效")
+	if src != "未接触" {
+		t.Fatalf("未接触来源应为未接触，得到 %q", src)
+	}
+	if w.penLast != 0.2 || !w.penHas {
+		t.Fatalf("未接触不能改写本笔保持压力，得到 has=%v last=%v", w.penHas, w.penLast)
+	}
+}
+
+// WinTab 悬停包（down=0）必须把上一包的 down/pressure 一起清掉，
+// 不能因为笔画还没结束就继续认为笔尖在接触。
+func TestWintabHoverClearsPressure(t *testing.T) {
+	w := Window{
+		wtCtx:      1,
+		wtDown:     true,
+		wtPressure: 0.8,
+		wtSeenDown: true,
+		strokeOn:   true,
+	}
+	raw := wtRawPacket{Valid: true}
+	raw.Words[7] = 0 // 悬停：w7 最低位为 0
+	w.applyWintab(raw)
+	if w.wtDown || w.wtPressure != 0 {
+		t.Fatalf("悬停包后仍有接触压力: down=%v pressure=%v", w.wtDown, w.wtPressure)
+	}
+	if p, _ := w.penPressure(true, 0, false, false); p == 0.8 {
+		t.Fatal("悬停后仍把旧压力当成当前压力")
 	}
 }
 
@@ -121,7 +144,7 @@ func TestPenPrefersCurrentInkOverStaleWT(t *testing.T) {
 		penHas:     true,
 		penLast:    0.2,
 	}
-	p, src := w.penPressure(true, 0.63, true)
+	p, src := w.penPressure(true, 0.63, true, true)
 	if p != 0.63 || src != "Ink" {
 		t.Fatalf("切回数位板时应使用当前 Ink 压力 0.63，得到 %v（来源 %s）", p, src)
 	}
