@@ -283,6 +283,8 @@ func TestLiquifyTonePreviewFrameCost(t *testing.T) {
 			ToneScale:   1,
 			Seq:         uint64(s + 1),
 		})
+		it := &a.Items[len(a.Items)-1]
+		it.Box = core.ToneBounds(it)
 	}
 	a.renderToneLayer()
 	a.Tool = core.ToolLiquify
@@ -305,6 +307,32 @@ func TestLiquifyTonePreviewFrameCost(t *testing.T) {
 	t.Logf("网点液化预览 %d 帧：平均 %v（PointerMove %v，Commit %v）", n, per, moveTotal/n, commitTotal/n)
 	if per > 30*time.Millisecond {
 		t.Errorf("网点液化预览平均 %v，超过 30ms", per)
+	}
+	// 拖动到最后一帧、还没松手：整层必须等于当前预览几何全量重建。
+	// 多笔网点、长距离拖动时会跨很多 256px 瓦片，漏掉任何一块都会在图上留方形缺口。
+	warp := a.toneWarpMap()
+	if warp == nil {
+		warp = make(map[uint64][]core.Pt)
+	}
+	for seq, pts := range a.liqTonePreview {
+		warp[seq] = pts
+	}
+	full := core.NewImage(a.Tone.W, a.Tone.H)
+	for i := range a.Items {
+		it := a.Items[i]
+		if it.Tool != core.ToolTone {
+			continue
+		}
+		pts := it.Points
+		if m, ok := warp[it.Seq]; ok && len(m) == len(it.Points) {
+			pts = m
+		}
+		cp := it
+		cp.Points = pts
+		core.RenderItem(&cp, full, a.Src, a.TextR)
+	}
+	if d := countDiffPixels(a.Tone, full, a.Tone.Bounds()); d != 0 {
+		t.Fatalf("长距离拖动后网点预览和几何重建差 %d 像素（tile 缺口）", d)
 	}
 }
 

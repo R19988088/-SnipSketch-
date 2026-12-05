@@ -116,6 +116,10 @@ type App struct {
 	// 网点不走像素双线性：每步按当前位移场把几何重画成清晰网屏，
 	// 旧位置和新位置一起清掉重画，所以松手不需要再还原/跳一次。
 	liqTonePreview map[uint64][]core.Pt
+	// liqTonePreviewBox 是预览几何的包围盒。拖动跨过多个区域后，某条网点的
+	// 原始 Box 可能已经离开当前笔刷，但它的预览几何仍在笔刷里；只按原始 Box
+	// 过滤会漏掉它，清瓦片后不重画，屏幕上就是一块块 tile 缺口。
+	liqTonePreviewBox map[uint64]core.Rect
 	// 网点也走同一套压感稳定器：压力→笔径只有一条链路。
 	toneStab    *core.Stabilizer
 	toneLast    core.Pt
@@ -625,6 +629,7 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 			a.liquifySnap = nil
 			a.liquifyField = nil
 			a.liqTonePreview = nil
+			a.liqTonePreviewBox = nil
 			return
 		}
 		if a.curItem.Tool == core.ToolSelect {
@@ -1174,8 +1179,8 @@ func (a *App) captureToneWarp() ([]core.ToneWarpEntry, *toneTileMask) {
 				if k < len(it.Widths) && it.Widths[k] > 0 {
 					r = it.Widths[k] / 2
 				}
-				tiles.mark(base[k].X, base[k].Y, r+2)
-				tiles.mark(pts[k].X, pts[k].Y, r+2)
+				tiles.mark(base[k].X, base[k].Y, r+2+toneTileSize)
+				tiles.mark(pts[k].X, pts[k].Y, r+2+toneTileSize)
 			}
 		}
 		// 段中间也可能被推动：端点任意一个动过，整条段的胶囊都要标上。
@@ -1190,8 +1195,8 @@ func (a *App) captureToneWarp() ([]core.ToneWarpEntry, *toneTileMask) {
 			if k < len(it.Widths) && it.Widths[k] > 0 && it.Widths[k]/2 > r {
 				r = it.Widths[k] / 2
 			}
-			tiles.markSegment(base[k-1], base[k], r+2)
-			tiles.markSegment(pts[k-1], pts[k], r+2)
+			tiles.markSegment(base[k-1], base[k], r+2+toneTileSize)
+			tiles.markSegment(pts[k-1], pts[k], r+2+toneTileSize)
 		}
 		if !any {
 			continue
@@ -1218,6 +1223,9 @@ func (a *App) previewToneLiquify(area core.Rect) core.Rect {
 	if a.liqTonePreview == nil {
 		a.liqTonePreview = make(map[uint64][]core.Pt)
 	}
+	if a.liqTonePreviewBox == nil {
+		a.liqTonePreviewBox = make(map[uint64]core.Rect)
+	}
 	for seq, pts := range a.liqTonePreview {
 		warp[seq] = pts
 	}
@@ -1233,7 +1241,10 @@ func (a *App) previewToneLiquify(area core.Rect) core.Rect {
 			continue
 		}
 		if !it.Box.Empty() && it.Box.Intersect(reach).Empty() {
-			continue
+			pb, hasPreview := a.liqTonePreviewBox[it.Seq]
+			if !hasPreview || pb.Intersect(reach).Empty() {
+				continue
+			}
 		}
 		old, ok := a.liqTonePreview[it.Seq]
 		if !ok || len(old) != len(it.Points) {
@@ -1250,8 +1261,8 @@ func (a *App) previewToneLiquify(area core.Rect) core.Rect {
 				if k < len(it.Widths) && it.Widths[k] > 0 {
 					r = it.Widths[k] / 2
 				}
-				mask.mark(old[k].X, old[k].Y, r+3)
-				mask.mark(q.X, q.Y, r+3)
+				mask.mark(old[k].X, old[k].Y, r+3+toneTileSize)
+				mask.mark(q.X, q.Y, r+3+toneTileSize)
 			}
 		}
 		if !changed {
@@ -1266,11 +1277,14 @@ func (a *App) previewToneLiquify(area core.Rect) core.Rect {
 			if k < len(it.Widths) && it.Widths[k] > 0 && it.Widths[k]/2 > r {
 				r = it.Widths[k] / 2
 			}
-			mask.markSegment(old[k-1], old[k], r+3)
-			mask.markSegment(pts[k-1], pts[k], r+3)
+			mask.markSegment(old[k-1], old[k], r+3+toneTileSize)
+			mask.markSegment(pts[k-1], pts[k], r+3+toneTileSize)
 		}
 		warp[it.Seq] = pts
 		a.liqTonePreview[it.Seq] = pts
+		pbItem := *it
+		pbItem.Points = pts
+		a.liqTonePreviewBox[it.Seq] = core.ToneBounds(&pbItem)
 	}
 	if mask.empty() {
 		return core.Rect{}
@@ -1434,6 +1448,7 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		a.toneBox = a.toneUnionBox()
 		// 网点拖动期按几何实时重画，不使用像素快照。
 		a.liqTonePreview = nil
+		a.liqTonePreviewBox = nil
 		// 拖动期的预览会一直覆盖 Layer，提笔才按快照重画一次。
 		a.liqDirty = core.Rect{}
 	case core.ToolTone:
