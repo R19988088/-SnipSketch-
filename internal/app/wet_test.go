@@ -97,7 +97,7 @@ func TestTriangleTipLiveEqualsRebuild(t *testing.T) {
 	}
 }
 
-// 三角笔头急转弯：每段起点、终点都落章，折点两侧自然叠住，不能断开。
+// 三角笔头急转弯：折点附近整段笔迹必须是实心的，不能被折角撕出白缝。
 func TestTriangleTipTurnStaysConnected(t *testing.T) {
 	a := newTestApp(t)
 	a.Tool = core.ToolPen
@@ -117,12 +117,13 @@ func TestTriangleTipTurnStaysConnected(t *testing.T) {
 		}
 	}
 
-	// 折点正上方 51px：靠折点两侧的三角叠出来，不能只靠一个尖角。
-	if c := a.Layer.At(int(top.X), int(top.Y)-51); c.A == 0 {
-		t.Fatalf("三角笔头转角处有断口: %v", c)
-	}
-	if c := a.Layer.At(int(top.X), int(top.Y)); c.A == 0 {
-		t.Fatalf("折点本身没落墨: %v", c)
+	// 折点下方是笔迹主体，横向扫几行都必须有墨；有白缝就会命中 A=0。
+	for _, dy := range []int{5, 20, 35} {
+		for x := int(top.X) - 12; x <= int(top.X)+12; x++ {
+			if c := a.Layer.At(x, int(top.Y)+dy); c.A == 0 {
+				t.Fatalf("三角笔头折点 (%d,%d) 有断口", x, int(top.Y)+dy)
+			}
+		}
 	}
 	live := a.Layer.Clone()
 	a.rebuild()

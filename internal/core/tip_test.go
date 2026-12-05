@@ -38,3 +38,26 @@ func TestTipTrianglePointsLoop(t *testing.T) {
 		t.Fatalf("顶点应朝下（Y 最大）: %v", pts)
 	}
 }
+
+// 宽三角笔 + 高频小步（每步 3px、小于落章间距）也必须一路落墨。
+// 旧实现 steps=floor(dist/step)=0 时直接返回空，lastStamp 还每帧前移，
+// 笔迹会停在起笔处——这正是宽笔"画着画着断了/只剩一个角"的来源。
+func TestTriangleShortSegmentsStillPaint(t *testing.T) {
+	im := NewImage(600, 400)
+	it := Item{Tool: ToolPen, Brush: BrushInk, Color: RGB(0, 0, 0), Width: 232, Opacity: 1, Tip: 1}
+	it.Points = append(it.Points, Pt{X: 100, Y: 200})
+	it.Widths = append(it.Widths, 232)
+	it.Pressures = append(it.Pressures, 1)
+	for i := 1; i <= 100; i++ {
+		it.Points = append(it.Points, Pt{X: 100 + float64(i)*3, Y: 200})
+		it.Widths = append(it.Widths, 232)
+		it.Pressures = append(it.Pressures, 1)
+	}
+	RenderItem(&it, im, nil, nil)
+	if im.At(250, 200).A == 0 {
+		t.Fatal("宽三角笔的小步移动没有落墨（笔迹断在起笔处）")
+	}
+	if im.At(300, 200).A == 0 {
+		t.Fatal("宽三角笔的小步移动没有走到中段")
+	}
+}

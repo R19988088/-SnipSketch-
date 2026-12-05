@@ -2,6 +2,7 @@ package core
 
 import (
 	"math"
+	"sort"
 )
 
 // 混合画笔（SAI 混色笔）。算法按 GrazySAI paint-core/src/mix.rs 移植：
@@ -60,15 +61,13 @@ func mixBoost(w float64, n int) float64 {
 	return w + (1-w)*w*(float64(n)/20)*0.8
 }
 
-// mixDab 是一颗待落的章。DX/DY 是这一段的方向（单位向量），三角图形跟着移动方向摆正。
-// Round 为真时按圆点落（只有起笔那一颗用，避免还没有方向时三角支出尖角）。
+// mixDab 是一颗待落的章。三角是一个固定朝向、随路径平移的图形，
+// 章只记录位置和半径，不携带方向或转角信息。
 type mixDab struct {
 	X, Y     float64
 	R        float64
 	Flow     float64
 	Pressure float64
-	DX, DY   float64
-	Round    bool
 }
 
 // Mixer 保存一支混合画笔的混色状态（跨印章的"上一批颜料"）。
@@ -209,17 +208,15 @@ func (s *Stroke) SetMix(p MixParams) {
 	s.Mix = NewMixer(p, s.Color)
 }
 
-// mixNode 是一颗采样点的落章：第一颗落圆点，之后沿线段补齐。
-// 生成规则和普通画笔完全一致（步长按本段最细半径、floor 步数、步数上限），
+// mixNode 是一颗采样点的落章：第一颗先落图形，之后沿线段补齐。
+// 生成规则和普通画笔一致（步长按本段最细半径、floor 步数、步数上限），
 // 只是章不再写遮罩，而是攒进混色队列。
 func (s *Stroke) mixNode(p Pt, r, flow, pressure float64) []Rect {
 	if !s.stampSet {
 		s.lastStamp = p
 		s.lastRadius = r
 		s.stampSet = true
-		// 起笔还没方向，三角先按固定朝向落会在起笔处支出一根尖；先落一颗圆点，
-		// 第一段从起点再按方向铺三角，盖住圆点。
-		dirty := s.mixDab(p.X, p.Y, r, flow, pressure, 0, 1, true)
+		dirty := s.mixDab(p.X, p.Y, r, flow, pressure)
 		if dirty.Empty() {
 			return nil
 		}
@@ -242,7 +239,7 @@ func (s *Stroke) mixNode(p Pt, r, flow, pressure float64) []Rect {
 
 // mixSegment 沿 a→b 盖一串章，和 stampNodeRects 的步长规则逐项对齐：
 // minR=min(ra,rb)、step=max(0.8, minR*2*Spacing)、steps=floor(dist/step)，
-// 超 64 步改 1.5*minR，超 512 步截断。规则一改，重绘的混色结果就会变。
+// 至少 1 步；超 64 步改 1.5*minR，超 512 步截断。规则一改，重绘的混色结果就会变。
 func (s *Stroke) mixSegment(a Pt, ra float64, b Pt, rb, flow, pressure float64) Rect {
 	dist := b.Dist(a)
 	if !isFinite(dist) || dist <= 0.01 {
@@ -261,36 +258,143 @@ func (s *Stroke) mixSegment(a Pt, ra float64, b Pt, rb, flow, pressure float64) 
 		steps = hardMaxSteps
 	}
 	if steps < 1 {
-		return Rect{}
+		// 段比一个落章间距还短时也必须画：宽笔 + 高频小步的输入
+		// 如果这里返回空，lastStamp 又每帧前移，笔迹会一直不落墨。
+		steps = 1
 	}
 	s.LastSteps = steps
-	dx, dy := 0.0, 1.0
-	if dist > 1e-9 {
-		dx = (b.X - a.X) / dist
-		dy = (b.Y - a.Y) / dist
+	if s.Tip == TipTriangle && s.Mix != nil && s.Mix.params.Pure {
+		// 三角是一个固定朝向的图形，沿这一段从 a 平移到 b。
+		// 直接把整段扫过的形状（两个三角的凸包）落一次，不按章距切碎；
+		// 这样边缘不会出现一颗颗三角叠出来的折角。
+		return s.sweepTriangle(a, ra, b, rb, flow, pressure)
 	}
 	var dirty Rect
-	// 图形沿这一段从 a 移到 b：起点和终点都落章（i=0 也落）。
-	// 折点两侧各落一颗，转角处自然叠住；这里不做任何角判断。
-	for i := 0; i <= steps; i++ {
+	// 其他笔头沿线段盖圆章；起点 a 已经在上一段/起笔时盖过，这里从 1 开始只盖后面的采样。
+	// 相邻两段在折点处共享 a 的章，自然叠住。这里没有角判断。
+	for i := 1; i <= steps; i++ {
 		t := float64(i) / float64(steps)
 		px := lerp(a.X, b.X, t)
 		py := lerp(a.Y, b.Y, t)
 		rr := lerp(ra, rb, t)
-		dirty = unionRect(dirty, s.mixDab(px, py, rr, flow, pressure, dx, dy, false))
+		dirty = unionRect(dirty, s.mixDab(px, py, rr, flow, pressure))
 	}
 	return dirty
 }
 
+// sweepTriangle 把固定朝向的三角从 a 平移到 b，落它们扫过的整个凸包。
+// 三角只是"图形移动"，没有方向旋转、没有折角判断、也没有接头补丁；
+// 扫过的区域本身就是连续的，所以边缘不会再出现一颗颗三角叠出来的折角。
+func (s *Stroke) sweepTriangle(a Pt, ra float64, b Pt, rb, flow, pressure float64) Rect {
+	if s.Dst == nil || s.Mix == nil || ra < 0.25 || rb < 0.25 || flow <= 0.002 {
+		return Rect{}
+	}
+	pa := TipTrianglePoints(a, ra)
+	pb := TipTrianglePoints(b, rb)
+	pts := append(append([]Pt{}, pa[:3]...), pb[:3]...)
+	hull := hullPoints(pts)
+	if len(hull) < 3 {
+		return Rect{}
+	}
+	// 先在当前画布上取样、调色，和逐章落笔的顺序保持一致。
+	s.mixFlush(true)
+	paint := s.Mix.paint(mixSample{}, 1, pressure)
+	soft := math.Max(ra, rb)*(1-clampF(s.Preset.Hardness, 0, 1)) + 0.5
+	if soft < 0.5 {
+		soft = 0.5
+	}
+	dst := s.Dst
+	clip := dst.ClipRect()
+	bound := BoundsOf(hull, 1)
+	x0 := maxInt(clip.X, int(math.Floor(bound.X)))
+	y0 := maxInt(clip.Y, int(math.Floor(bound.Y)))
+	x1 := mini(clip.Right(), int(math.Ceil(bound.Right())))
+	y1 := mini(clip.Bottom(), int(math.Ceil(bound.Bottom())))
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			cov := convexCover(hull, float64(x)+0.5, float64(y)+0.5, soft)
+			if cov <= 0.002 {
+				continue
+			}
+			mixLayPixel(dst, x, y, cov*flow, paint)
+		}
+	}
+	if x1 <= x0 || y1 <= y0 {
+		return Rect{}
+	}
+	return Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+}
+
+// convexCover 是凸多边形对像素中心的覆盖率：先判在不在多边形内，
+// 再取到各边的最小距离，按 soft 羽化。三角笔头原来用的也是同一套羽化规则。
+func convexCover(pts []Pt, x, y, soft float64) float64 {
+	if !pointInPolygon(x, y, pts) {
+		return 0
+	}
+	minDist := math.Inf(1)
+	for i := range pts {
+		j := (i + 1) % len(pts)
+		ex, ey := pts[j].X-pts[i].X, pts[j].Y-pts[i].Y
+		l := math.Hypot(ex, ey)
+		if l <= 1e-9 {
+			continue
+		}
+		d := math.Abs(ex*(y-pts[i].Y)-ey*(x-pts[i].X)) / l
+		if d < minDist {
+			minDist = d
+		}
+	}
+	if math.IsInf(minDist, 1) {
+		return 0
+	}
+	return clampF(minDist/soft, 0, 1)
+}
+
+// hullPoints 返回给定点的凸包（单调链）。重复点会被自然去掉。
+func hullPoints(ps []Pt) []Pt {
+	if len(ps) < 3 {
+		return nil
+	}
+	sort.Slice(ps, func(i, j int) bool {
+		if ps[i].X == ps[j].X {
+			return ps[i].Y < ps[j].Y
+		}
+		return ps[i].X < ps[j].X
+	})
+	cross := func(o, a, b Pt) float64 {
+		return (a.X-o.X)*(b.Y-o.Y) - (a.Y-o.Y)*(b.X-o.X)
+	}
+	lower := make([]Pt, 0, len(ps))
+	for _, p := range ps {
+		for len(lower) >= 2 && cross(lower[len(lower)-2], lower[len(lower)-1], p) <= 0 {
+			lower = lower[:len(lower)-1]
+		}
+		lower = append(lower, p)
+	}
+	upper := make([]Pt, 0, len(ps))
+	for i := len(ps) - 1; i >= 0; i-- {
+		p := ps[i]
+		for len(upper) >= 2 && cross(upper[len(upper)-2], upper[len(upper)-1], p) <= 0 {
+			upper = upper[:len(upper)-1]
+		}
+		upper = append(upper, p)
+	}
+	hull := append(lower[:len(lower)-1], upper[:len(upper)-1]...)
+	if len(hull) < 3 {
+		return nil
+	}
+	return hull
+}
+
 // mixDab 把一颗章塞进混色队列；队列满一批就取样、调色、落笔。
-func (s *Stroke) mixDab(cx, cy, r, flow, pressure float64, dx, dy float64, round bool) Rect {
+func (s *Stroke) mixDab(cx, cy, r, flow, pressure float64) Rect {
 	if !isFinite(cx) || !isFinite(cy) || !isFinite(r) || !isFinite(flow) {
 		return Rect{}
 	}
 	if r < 0.25 || flow <= 0.002 {
 		return Rect{}
 	}
-	s.pending = append(s.pending, mixDab{X: cx, Y: cy, R: r, Flow: flow, Pressure: pressure, DX: dx, DY: dy, Round: round})
+	s.pending = append(s.pending, mixDab{X: cx, Y: cy, R: r, Flow: flow, Pressure: pressure})
 	s.mixFlush(false)
 	half := int(math.Ceil(r)) + 2
 	return Rect{int(math.Floor(cx)) - half, int(math.Floor(cy)) - half, half * 2, half * 2}
@@ -336,11 +440,11 @@ func (s *Stroke) mixBatch(dabs []mixDab) {
 		if soft < 0.5 {
 			soft = 0.5
 		}
-		tri := s.Tip == TipTriangle && s.Mix != nil && s.Mix.params.Pure && !d.Round
+		tri := s.Tip == TipTriangle && s.Mix != nil && s.Mix.params.Pure
 		var stamp triStamp
 		reach := d.R + 1
 		if tri {
-			stamp = newTriStampDir(d.R, d.DX, d.DY)
+			stamp = newTriStamp(d.R)
 			reach = d.R*1.1 + 1
 		}
 		x0 := maxInt(0, int(math.Floor(d.X-reach)))
@@ -505,7 +609,7 @@ func replayWetStroke(layer *Image, it *Item, p MixParams, kind BrushKind) Rect {
 		prevP = it.Pressures[0]
 	}
 	flow := s.Preset.FlowForPressure(prevP) * s.Opacity
-	box = unionRect(box, s.mixDab(prev.X, prev.Y, prevR, flow, prevP, 0, 1, true))
+	box = unionRect(box, s.mixDab(prev.X, prev.Y, prevR, flow, prevP))
 	s.lastStamp = prev
 	s.lastRadius = prevR
 	s.stampSet = true

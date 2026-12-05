@@ -850,7 +850,11 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	// 取压只有这一处：WinTab 优先、断流保持、没 WT 才用 Ink。
 	pressure, src := w.penPressure(isPen, ink, hasPressure)
 	w.app.PenSource = src
-	w.lastPointerAt = time.Now()
+	// 只有"接触/按下/抬笔"的指针事件才参与鼠标消息去重。
+	// 笔悬停、鼠标悬停都会持续发 WM_POINTERUPDATE；如果连悬停也刷新 lastPointerAt，
+	// 鼠标消息会被 80ms 去重永久压掉，表现就是笔碰过以后鼠标点不中画笔、也拖不动尺寸。
+	contact := message == wmPointerDown || message == wmPointerUp || w.strokeOn
+	w.notePointerActivity(contact)
 	// 所有指针事件都记，pointerType 能区分笔(1)/触摸(2)/鼠标(3)
 	w.notePenSample(pen, pen.PenMask, pressure)
 
@@ -879,8 +883,18 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	return true
 }
 
-func (w *Window) handleMouse(message, lParam uintptr) {
-	// 笔事件与鼠标事件会成对到达，避免重复处理
+// notePointerActivity 记录"最近一次指针接触"的时间，供 handleMouse 去重。
+// 悬停包不算：悬停不是输入动作，不能把鼠标消息一直挡掉。
+// 笔和鼠标都只认按下/抬笔/拖动中的包；鼠标没有 pointer down 的机器会走
+// handleMouse 兜底，此时没有接触包，鼠标消息不会被误挡。
+func (w *Window) notePointerActivity(contact bool) {
+	if !contact {
+		return
+	}
+	w.lastPointerAt = time.Now()
+}
+
+func (w *Window) handleMouse(message, lParam uintptr) { // 笔事件与鼠标事件会成对到达，避免重复处理
 	if time.Since(w.lastPointerAt) < 80*time.Millisecond {
 		return
 	}
