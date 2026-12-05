@@ -64,6 +64,28 @@ func TestToolbarMatchesPicSSSBoardAndFits(t *testing.T) {
 	}
 }
 
+// 普通画笔选中时，顶部工具条要直接带一个笔头切换按钮（圆形/三角）；
+// 其他画笔（铅笔等）不显示，避免混淆。
+func TestPenToolbarHasBrushTipSwitch(t *testing.T) {
+	tb := Toolbar{Theme: PicSSSTheme()}
+	st := ViewState{DPI: 1, Tool: core.ToolPen, Width: 12}
+	tb.Layout(0, 0, st)
+	rows := map[int]bool{}
+	for _, b := range tb.Buttons {
+		if b.Hit.Kind == HitBrushTip {
+			rows[b.Hit.Row] = true
+		}
+	}
+	if len(rows) != 2 {
+		t.Fatalf("笔头切换应有圆形/三角两格，实际 %d 格", len(rows))
+	}
+	st.Tool = core.ToolPencil
+	tb.Layout(0, 0, st)
+	if hasKind(tb, HitBrushTip) {
+		t.Fatal("铅笔不该显示笔头切换按钮")
+	}
+}
+
 func hasParam(tb Toolbar, key ParamKey) bool {
 	for _, b := range tb.Buttons {
 		if b.Hit.Kind == HitScrub && b.Hit.Key == key {

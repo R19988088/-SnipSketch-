@@ -278,6 +278,7 @@ func (a *App) View() ui.ViewState {
 		Color:           a.Color,
 		Width:           a.Width,
 		Opacity:         a.Opacity,
+		BrushTip:        a.BrushTip,
 		ScreenW:         float64(a.Screen.W),
 		ScreenH:         float64(a.Screen.H),
 		LiqStrength:     a.LiqStrength,
@@ -1868,6 +1869,12 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 		a.scrubValue = scrubStartValue(h.Key, a.View())
 		a.scrubRemainder = 0
 		a.scrubLastX = p.X
+		return
+	case ui.HitBrushTip:
+		// 顶部两个笔头小格：点哪个就是哪个，立即生效并记住。
+		a.BrushTip = h.Row
+		a.saveSettings()
+		a.toolbarChanged()
 		return
 	case ui.HitLiqMode:
 		if h.Row >= 0 && h.Row <= 2 {

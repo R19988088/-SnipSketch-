@@ -229,6 +229,7 @@ func (a *App) saveSettings() {
 	toneDiameter := a.ToneDiameter
 	liquifyDiameter := a.LiquifyDiameter
 	liquifyMode := float64(a.LiquifyMode)
+	brushTip := float64(a.BrushTip)
 	var mixWidth, mixBlend, mixDil, mixPersist *float64
 	if a.mixTouched {
 		mixWidth = &a.MixWidth
@@ -250,6 +251,7 @@ func (a *App) saveSettings() {
 		BucketTol:       &bucket,
 		MosaicBlock:     &mosaic,
 		TonePattern:     &pattern,
+		BrushTip:        &brushTip,
 		MixWidth:        mixWidth,
 		MixBlend:        mixBlend,
 		MixDilution:     mixDil,

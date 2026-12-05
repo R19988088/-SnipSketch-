@@ -5,6 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"sketchshot/internal/core"
+	"sketchshot/internal/ui"
 )
 
 // 笔头设置：缺省是圆形；读到 1 才用三角，超出范围也回到圆形。
@@ -25,6 +28,24 @@ func TestDefaultBrushTip(t *testing.T) {
 	}
 	if got := defaultBrushTip(); got != 0 {
 		t.Fatalf("越界的 brushTip 应回到圆形: %d", got)
+	}
+}
+
+// 顶部工具条的笔头小格点一下要立即切到对应形状并写回设置。
+func TestToolbarBrushTipSwitchPersists(t *testing.T) {
+	a := newTestApp(t)
+	a.Tool = core.ToolPen
+	a.BrushTip = 0
+	a.clickToolbar(ui.Hit{Kind: ui.HitBrushTip, Row: 1}, core.Pt{})
+	if a.BrushTip != 1 {
+		t.Fatalf("点三角没切过去: %d", a.BrushTip)
+	}
+	if v := loadSettings().BrushTip; v == nil || *v != 1 {
+		t.Fatalf("笔头切换没写回设置: %v", v)
+	}
+	a.clickToolbar(ui.Hit{Kind: ui.HitBrushTip, Row: 0}, core.Pt{})
+	if a.BrushTip != 0 {
+		t.Fatalf("点圆形没切回来: %d", a.BrushTip)
 	}
 }
 

@@ -60,12 +60,15 @@ func mixBoost(w float64, n int) float64 {
 	return w + (1-w)*w*(float64(n)/20)*0.8
 }
 
-// mixDab 是一颗待落的章。
+// mixDab 是一颗待落的章。DX/DY 是运笔方向（单位向量），三角笔头跟着它转。
+// Round 为真时强制圆形（三角笔头在折点补的圆角接头）。
 type mixDab struct {
 	X, Y     float64
 	R        float64
 	Flow     float64
 	Pressure float64
+	DX, DY   float64
+	Round    bool
 }
 
 // Mixer 保存一支混合画笔的混色状态（跨印章的"上一批颜料"）。
@@ -214,7 +217,8 @@ func (s *Stroke) mixNode(p Pt, r, flow, pressure float64) []Rect {
 		s.lastStamp = p
 		s.lastRadius = r
 		s.stampSet = true
-		dirty := s.mixDab(p.X, p.Y, r, flow, pressure)
+		// 起笔还没方向，三角硬朝下会在起笔处支出一根尖；先用圆头落一颗，等第一段再按方向铺三角。
+		dirty := s.mixDab(p.X, p.Y, r, flow, pressure, 0, 1, true)
 		if dirty.Empty() {
 			return nil
 		}
@@ -259,26 +263,43 @@ func (s *Stroke) mixSegment(a Pt, ra float64, b Pt, rb, flow, pressure float64) 
 		return Rect{}
 	}
 	s.LastSteps = steps
+	dx, dy := 0.0, 1.0
+	if dist > 1e-9 {
+		dx = (b.X - a.X) / dist
+		dy = (b.Y - a.Y) / dist
+	}
 	var dirty Rect
+	// 三角笔头折得比较急时，两段三角只在尖角处相接，外侧会留下缺口。
+	// 在折点补一颗 0.9r 的圆接头（不超出三角底边宽度），转角就连续了。
+	if s.Tip == TipTriangle && s.Mix != nil && s.Mix.params.Pure {
+		if s.dirSet && s.lastDirX*dx+s.lastDirY*dy < 0.96 {
+			joinR := ra * 0.9
+			if joinR < 0.5 {
+				joinR = 0.5
+			}
+			dirty = unionRect(dirty, s.mixDab(a.X, a.Y, joinR, flow, pressure, 0, 1, true))
+		}
+		s.lastDirX, s.lastDirY, s.dirSet = dx, dy, true
+	}
 	for i := 1; i <= steps; i++ {
 		t := float64(i) / float64(steps)
 		px := lerp(a.X, b.X, t)
 		py := lerp(a.Y, b.Y, t)
 		rr := lerp(ra, rb, t)
-		dirty = unionRect(dirty, s.mixDab(px, py, rr, flow, pressure))
+		dirty = unionRect(dirty, s.mixDab(px, py, rr, flow, pressure, dx, dy, false))
 	}
 	return dirty
 }
 
 // mixDab 把一颗章塞进混色队列；队列满一批就取样、调色、落笔。
-func (s *Stroke) mixDab(cx, cy, r, flow, pressure float64) Rect {
+func (s *Stroke) mixDab(cx, cy, r, flow, pressure float64, dx, dy float64, round bool) Rect {
 	if !isFinite(cx) || !isFinite(cy) || !isFinite(r) || !isFinite(flow) {
 		return Rect{}
 	}
 	if r < 0.25 || flow <= 0.002 {
 		return Rect{}
 	}
-	s.pending = append(s.pending, mixDab{X: cx, Y: cy, R: r, Flow: flow, Pressure: pressure})
+	s.pending = append(s.pending, mixDab{X: cx, Y: cy, R: r, Flow: flow, Pressure: pressure, DX: dx, DY: dy, Round: round})
 	s.mixFlush(false)
 	half := int(math.Ceil(r)) + 2
 	return Rect{int(math.Floor(cx)) - half, int(math.Floor(cy)) - half, half * 2, half * 2}
@@ -324,11 +345,11 @@ func (s *Stroke) mixBatch(dabs []mixDab) {
 		if soft < 0.5 {
 			soft = 0.5
 		}
-		tri := s.Tip == TipTriangle && s.Mix != nil && s.Mix.params.Pure
+		tri := s.Tip == TipTriangle && s.Mix != nil && s.Mix.params.Pure && !d.Round
 		var stamp triStamp
 		reach := d.R + 1
 		if tri {
-			stamp = newTriStamp(d.R)
+			stamp = newTriStampDir(d.R, d.DX, d.DY)
 			reach = d.R*1.1 + 1
 		}
 		x0 := maxInt(0, int(math.Floor(d.X-reach)))
@@ -493,7 +514,7 @@ func replayWetStroke(layer *Image, it *Item, p MixParams, kind BrushKind) Rect {
 		prevP = it.Pressures[0]
 	}
 	flow := s.Preset.FlowForPressure(prevP) * s.Opacity
-	box = unionRect(box, s.mixDab(prev.X, prev.Y, prevR, flow, prevP))
+	box = unionRect(box, s.mixDab(prev.X, prev.Y, prevR, flow, prevP, 0, 1, true))
 	s.lastStamp = prev
 	s.lastRadius = prevR
 	s.stampSet = true

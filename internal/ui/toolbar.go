@@ -29,6 +29,8 @@ const (
 	HitScrub
 	// HitLiqMode 是液化模式按钮：0 推动 / 1 膨胀 / 2 收缩。
 	HitLiqMode
+	// HitBrushTip 是普通画笔笔头小格：Row 0 圆形 / 1 三角，点哪个切哪个。
+	HitBrushTip
 )
 
 // 弹出面板的内容：直径、画笔不透明度、当前工具参数。
@@ -93,10 +95,12 @@ type Button struct {
 
 // ViewState 是工具条绘制需要的应用状态（只读）。
 type ViewState struct {
-	Tool         core.Tool
-	Color        core.Color
-	Width        float64
-	Opacity      float64
+	Tool    core.Tool
+	Color   core.Color
+	Width   float64
+	Opacity float64
+	// BrushTip 是普通画笔的笔头形状：0 圆形 / 1 三角。
+	BrushTip     int
 	Pressure     bool
 	CanUndo      bool
 	CanRedo      bool
@@ -188,14 +192,18 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	for i, tool := range core.ToolOrder {
 		var scrubs []scrubSpec
 		modes := 0
+		tipBtn := false
 		if tool == st.Tool {
-			scrubs, modes = paramBlock(tool, s)
+			scrubs, modes, tipBtn = paramBlock(tool, s)
 		}
 		w := btn
 		for _, sc := range scrubs {
 			w += sc.W
 		}
 		w += float64(modes) * 26 * s
+		if tipBtn {
+			w += 44 * s
+		}
 		pill := core.Rect{int(cx), int(cy), int(w), int(btn)}
 		if tool == st.Tool {
 			t.selPill = pill
@@ -207,6 +215,15 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 			r := core.Rect{int(px), int(cy), int(sc.W), int(btn)}
 			t.Buttons = append(t.Buttons, Button{Rect: r, Hit: Hit{Kind: HitScrub, Key: sc.Key}})
 			px += sc.W
+		}
+		if tipBtn {
+			// 圆形 / 三角两个小格并排，当前笔头实心、另一个灰着，点哪个切哪个。
+			side := 22 * s
+			for k := 0; k < 2; k++ {
+				r := core.Rect{int(px), int(cy) + int((btn-side)/2), int(side), int(side)}
+				t.Buttons = append(t.Buttons, Button{Rect: r, Hit: Hit{Kind: HitBrushTip, Row: k}})
+				px += side
+			}
 		}
 		for m := 0; m < modes; m++ {
 			side := 24 * s
@@ -278,30 +295,34 @@ type scrubSpec struct {
 	W   float64
 }
 
-// paramBlock 返回某工具在按钮右侧就地展开的参数：可拖数值 + 液化模式按钮数量。
-func paramBlock(tool core.Tool, s float64) ([]scrubSpec, int) {
+// paramBlock 返回某工具在按钮右侧就地展开的参数：可拖数值、液化模式按钮数量、
+// 以及是否要显示普通画笔的笔头切换按钮。
+func paramBlock(tool core.Tool, s float64) ([]scrubSpec, int, bool) {
 	switch tool {
-	case core.ToolPen, core.ToolPencil, core.ToolEraser:
-		return []scrubSpec{{ParamWidth, 52 * s}}, 0
+	case core.ToolPen:
+		// 普通画笔：尺寸 + 笔头形状（圆形/三角）直接放在顶部工具条里切换。
+		return []scrubSpec{{ParamWidth, 52 * s}}, 0, true
+	case core.ToolPencil, core.ToolEraser:
+		return []scrubSpec{{ParamWidth, 52 * s}}, 0, false
 	case core.ToolMix:
 		return []scrubSpec{
 			{ParamMixWidth, 52 * s},
 			{ParamMixBlend, 44 * s},
 			{ParamMixDilution, 44 * s},
 			{ParamMixPersist, 44 * s},
-		}, 0
+		}, 0, false
 	case core.ToolTone:
 		return []scrubSpec{
 			{ParamToneDiameter, 58 * s},
 			{ParamToneScale, 46 * s},
 			{ParamToneDensity, 50 * s},
-		}, 0
+		}, 0, false
 	case core.ToolBucket:
-		return []scrubSpec{{ParamBucketTolerance, 36 * s}}, 0
+		return []scrubSpec{{ParamBucketTolerance, 36 * s}}, 0, false
 	case core.ToolLiquify:
-		return []scrubSpec{{ParamLiquifyDiameter, 52 * s}}, 3
+		return []scrubSpec{{ParamLiquifyDiameter, 52 * s}}, 3, false
 	}
-	return nil, 0
+	return nil, 0, false
 }
 
 // scrubValueText 返回某个内联数值的显示文本，精度按 picSSS 的控件定义。
@@ -592,6 +613,28 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 			}
 		}
 
+	case HitBrushTip:
+		active := st.BrushTip == b.Hit.Row
+		if hot && !active {
+			im.FillCircle(br.X+br.W/2, br.Y+br.H/2, br.W/2, th.HoverFill)
+		}
+		cx, cy := br.X+br.W/2, br.Y+br.H/2
+		c := th.IconDim
+		if active {
+			c = th.Icon
+		}
+		if b.Hit.Row == 1 {
+			// 三角图标（顶点朝上），和实际落笔的三角笔头对应。
+			sz := br.W * 0.30
+			im.FillPolygon([]core.Pt{
+				{X: cx, Y: cy - sz},
+				{X: cx - sz*0.9, Y: cy + sz*0.65},
+				{X: cx + sz*0.9, Y: cy + sz*0.65},
+			}, c)
+		} else {
+			im.FillCircle(cx, cy, br.W*0.27, c)
+		}
+
 	case HitLiqMode:
 		selected := st.LiquifyMode == b.Hit.Row
 		if hot || selected {
@@ -736,7 +779,7 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 	}
 }
 
-func sameHitRect(a, b Hit) bool { return true }
+func sameHitRect(a, b Hit) bool { return a.Row == b.Row }
 
 // toolValueText 返回工具按钮里内联显示的数值；没有就返回空串。
 func toolValueText(t core.Tool, st ViewState) string {

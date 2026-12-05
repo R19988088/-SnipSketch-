@@ -97,6 +97,40 @@ func TestTriangleTipLiveEqualsRebuild(t *testing.T) {
 	}
 }
 
+// 三角笔头急转弯：折点外侧要补上圆角接头，不能只靠两个尖角相接留下断口。
+func TestTriangleTipTurnStaysConnected(t *testing.T) {
+	a := newTestApp(t)
+	a.Tool = core.ToolPen
+	a.BrushTip = 1
+	a.Width = 120
+	a.Color = core.RGB(20, 20, 20)
+	a.Pressure = false
+	a.beginAnnotation(core.Pt{X: 700, Y: 680}, 1, false)
+	a.PointerMove(core.Pt{X: 880, Y: 420}, 1, false)
+	a.PointerMove(core.Pt{X: 1060, Y: 680}, 1, false)
+	a.PointerUp(core.Pt{X: 1060, Y: 680}, 1, false)
+	idx := len(a.Items) - 1
+	top := a.Items[idx].Points[0]
+	for _, p := range a.Items[idx].Points {
+		if p.Y < top.Y {
+			top = p
+		}
+	}
+
+	// 折点正上方 51px：只有圆角接头能盖到。
+	if c := a.Layer.At(int(top.X), int(top.Y)-51); c.A == 0 {
+		t.Fatalf("三角笔头转角处有断口: %v", c)
+	}
+	if c := a.Layer.At(int(top.X), int(top.Y)); c.A == 0 {
+		t.Fatalf("折点本身没落墨: %v", c)
+	}
+	live := a.Layer.Clone()
+	a.rebuild()
+	if d := countDiffPixels(a.Layer, live, live.Bounds()); d != 0 {
+		t.Fatalf("三角转弯笔迹手绘和重建不一致: %d 像素", d)
+	}
+}
+
 // 圆形笔头保持默认：同一位置上方 27px 必须还有笔（半径 30 的圆）。
 func TestRoundTipKeepsCircle(t *testing.T) {
 	a := newTestApp(t)
