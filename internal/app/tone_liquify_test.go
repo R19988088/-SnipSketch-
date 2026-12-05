@@ -255,6 +255,57 @@ func TestLiquifyTonePreviewIsGeometricBeforePointerUp(t *testing.T) {
 	}
 }
 
+func TestLiquifyToneSecondPassStartsFromFirstResult(t *testing.T) {
+	a := newTestApp(t)
+	a.TonePattern = 2
+	a.ToneDiameter = 24
+	a.ToneDensity = 60
+	a.ToneAngle = 45
+	a.ToneScale = 1
+	a.ToneProfiles[1] = core.ToneProfile{Density: 60, Angle: 45, Scale: 1, Pattern: 2}
+	drawToneForTest(a, 620, 380)
+
+	// 第一笔液化：把网点推到中间位置并提交。
+	a.Tool = core.ToolLiquify
+	a.LiquifyDiameter = 120
+	a.beginAnnotation(core.Pt{X: 620, Y: 420}, 1, false)
+	a.PointerMove(core.Pt{X: 620, Y: 390}, 1, false)
+	a.PointerUp(core.Pt{X: 620, Y: 380}, 1, false)
+	a.Commit()
+	prior := a.toneWarpMap()
+	if len(prior) == 0 {
+		t.Fatal("第一笔液化没有记录网点几何")
+	}
+
+	// 第二笔液化刚拖第一步时，网点必须从第一笔的结果继续，不能先回到原始位置。
+	a.Tool = core.ToolLiquify
+	a.LiquifyDiameter = 120
+	a.beginAnnotation(core.Pt{X: 620, Y: 400}, 1, false)
+	a.PointerMove(core.Pt{X: 620, Y: 360}, 1, false)
+
+	full := core.NewImage(a.Tone.W, a.Tone.H)
+	for i := range a.Items {
+		it := a.Items[i]
+		if it.Tool != core.ToolTone {
+			continue
+		}
+		base := it.Points
+		if m, ok := prior[it.Seq]; ok && len(m) == len(it.Points) {
+			base = m
+		}
+		pts := make([]core.Pt, len(base))
+		for k := range base {
+			pts[k] = a.liquifyField.MapPoint(base[k])
+		}
+		cp := it
+		cp.Points = pts
+		core.RenderItem(&cp, full, a.Src, a.TextR)
+	}
+	if d := countDiffPixels(a.Tone, full, a.Tone.Bounds()); d != 0 {
+		t.Fatalf("第二笔液化第一步和「第一笔结果 + 新位移场」差 %d 像素（网点跳回了最早位置）", d)
+	}
+}
+
 func TestLiquifyTonePreviewFrameCost(t *testing.T) {
 	a := newTestApp(t)
 	a.TonePattern = 2

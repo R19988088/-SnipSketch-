@@ -480,6 +480,10 @@ func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
 		a.updateTone(p, pressure)
 		return
 	}
+	if a.curItem != nil && a.curItem.Tool == core.ToolEraser {
+		a.updateEraser(p, pressure)
+		return
+	}
 	if a.ShowToolbar {
 		x, y := int(p.X), int(p.Y)
 		nh := ui.Hit{Kind: ui.HitNone}
@@ -1211,9 +1215,13 @@ func (a *App) previewToneLiquify() core.Rect {
 	if a.Tone == nil || !a.Tone.Valid() || a.liquifyField == nil || a.Tone.W != a.liquifyField.W || a.Tone.H != a.liquifyField.H {
 		return core.Rect{}
 	}
-	warp := a.toneWarpMap()
-	if warp == nil {
-		warp = make(map[uint64][]core.Pt)
+	// prior 是本次液化开始前已经生效的几何（可能来自之前的多次液化）。
+	// 这一笔的新位移场必须叠在它上面，不能从 Item 的原始 Points 重新映射，
+	// 否则每次重新开始液化，网点都会先跳回最早未液化的位置。
+	prior := a.toneWarpMap()
+	warp := make(map[uint64][]core.Pt)
+	for seq, pts := range prior {
+		warp[seq] = pts
 	}
 	if a.liqTonePreview == nil {
 		a.liqTonePreview = make(map[uint64][]core.Pt)
@@ -1227,13 +1235,17 @@ func (a *App) previewToneLiquify() core.Rect {
 		if it.Tool != core.ToolTone || len(it.Points) == 0 {
 			continue
 		}
+		base := it.Points
+		if mapped, ok := prior[it.Seq]; ok && len(mapped) == len(it.Points) {
+			base = mapped
+		}
 		old, ok := a.liqTonePreview[it.Seq]
 		if !ok || len(old) != len(it.Points) {
-			old = it.Points
+			old = base
 		}
 		pts := make([]core.Pt, len(it.Points))
 		changed := false
-		for k, p := range it.Points {
+		for k, p := range base {
 			q := a.liquifyField.MapPoint(p)
 			pts[k] = q
 			if q != old[k] {
@@ -1388,8 +1400,16 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		item.Points = append(item.Points, loc)
 		item.Widths = append(item.Widths, a.stroke.LastDiameter())
 	case core.ToolEraser:
-		a.curItem = &core.Item{Tool: core.ToolEraser, Start: loc, End: loc}
-		a.eraseAt(loc)
+		a.curItem = &core.Item{
+			Tool:   core.ToolEraser,
+			Start:  loc,
+			End:    loc,
+			Width:  a.Width,
+			Points: []core.Pt{loc},
+		}
+		a.Redo = nil
+		a.dragBox = core.Rect{}
+		a.erasedSegment(loc, loc, a.eraserRadius(pressure))
 	case core.ToolBucket:
 		a.Items = append(a.Items, core.Item{
 			Tool:      core.ToolBucket,
@@ -1814,8 +1834,7 @@ func (a *App) updateDragItem(p core.Pt) {
 	loc := a.toLocal(p)
 	switch a.curItem.Tool {
 	case core.ToolEraser:
-		a.curItem.Points = append(a.curItem.Points, loc)
-		a.eraseAt(loc)
+		a.updateEraser(p, 1)
 	case core.ToolSelect:
 		a.curItem.End = loc
 		if a.preDrag != nil {
@@ -1843,17 +1862,44 @@ func (a *App) updateDragItem(p core.Pt) {
 	}
 }
 
-func (a *App) eraseAt(loc core.Pt) {
-	hit := -1
-	for i := len(a.Items) - 1; i >= 0; i-- {
-		if core.HitItem(&a.Items[i], loc, a.Width/2+2) {
-			hit = i
-			break
-		}
+// eraserRadius 是橡皮当前半径：和画笔共用直径与压力，鼠标按满径。
+func (a *App) eraserRadius(pressure float64) float64 {
+	base := a.Width / 2
+	if base < 0.5 {
+		base = 0.5
 	}
-	if hit >= 0 {
-		a.Items = append(a.Items[:hit], a.Items[hit+1:]...)
-		a.rebuild()
+	if !a.Pressure {
+		return base
+	}
+	return math.Max(0.5, base*clampF(pressure, 0, 1.8))
+}
+
+// updateEraser 沿着两次采样之间的胶囊连续擦除。橡皮不是对象删除器：
+// 它和画笔一样是一条路径，必须同时擦掉标注层的颜色与网点层的墨点。
+func (a *App) updateEraser(p core.Pt, pressure float64) {
+	if a.curItem == nil || a.curItem.Tool != core.ToolEraser {
+		return
+	}
+	loc := a.toLocal(p)
+	from := a.curItem.End
+	a.erasedSegment(from, loc, a.eraserRadius(pressure))
+	a.curItem.Points = append(a.curItem.Points, loc)
+	a.curItem.End = loc
+}
+
+// erasedSegment 一次擦除标注层与网点层的同一段胶囊，只报一个脏矩形。
+// 网点层是预乘 alpha，必须连 RGB 一起按覆盖率衰减；标注层是直通 alpha，
+// 只改 A 通道，避免半透明边缘被二次乘黑。
+func (a *App) erasedSegment(from, to core.Pt, radius float64) {
+	if a.Layer == nil {
+		return
+	}
+	box := core.EraseSegment(a.Layer, from, to, radius, radius, false)
+	if a.Tone != nil && a.Tone.Valid() {
+		box = unionBox(box, core.EraseSegment(a.Tone, from, to, radius, radius, true))
+	}
+	if !box.Empty() {
+		a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 	}
 }
 
