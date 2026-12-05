@@ -28,6 +28,8 @@ type MixParams struct {
 	Dilution    float64 // 稀释：颜料吃进画布的透明度
 	Persistence float64 // 持久：这一批颜料从上一批带过来多少
 	ByPressure  bool    // 压力控制混色（轻压只推色不落色）
+	// Pure 是"普通画笔"模式：同一套落章链路，但不取样、不混色，只落笔色。
+	Pure bool
 }
 
 // DefaultMixParams 是混合画笔的出厂参数：偏"抹开"而不是"覆盖"。
@@ -79,6 +81,10 @@ type Mixer struct {
 	hasLast bool
 
 	batch int
+	// brushKS 是笔色的颜料查表结果（一支笔只算一次），Pure 模式不用。
+	brushKS  [38]float64
+	brushLA  float64
+	brushKSS bool
 }
 
 // NewMixer 按混色参数和笔色建状态机。
@@ -119,7 +125,18 @@ type mixSample struct {
 }
 
 // paint 用画布平均色算出这一批的颜料色（预乘 RGBA，0..1）。
+// 混色的核心一步：画布色和笔色按 PhotoCraft 的 PM_lut 颜料模型搅在一起
+// （pigmentLerp），而不是原来的 RGB 线性插值——红压蓝才会出紫，黄压蓝才出绿。
 func (m *Mixer) paint(sm mixSample, n int, pressure float64) [4]float64 {
+	if m.params.Pure {
+		// 普通画笔：不取样、不混色，只落笔色。
+		var out [4]float64
+		for i := 0; i < 3; i++ {
+			out[i] = m.brush[i] * m.brushA
+		}
+		out[3] = m.brushA
+		return out
+	}
 	blend := m.blend
 	dil := m.dilution
 	if m.params.ByPressure {
@@ -146,6 +163,7 @@ func (m *Mixer) paint(sm mixSample, n int, pressure float64) [4]float64 {
 		}
 	}
 	alpha := c[3]
+	// 画布是空的时候，"笔下方"其实就是笔色本身（SAI 的 straight 回填）。
 	straight := m.brush
 	if alpha > 1.0/128 {
 		for i := 0; i < 3; i++ {
@@ -153,15 +171,19 @@ func (m *Mixer) paint(sm mixSample, n int, pressure float64) [4]float64 {
 		}
 	}
 	a := alpha + (1-alpha)*dil
-	cc := c
-	for i := 0; i < 3; i++ {
-		cc[i] = c[i] + (straight[i]-c[i])*dil
+	// 颜料混色：画布色 → 笔色，权重就是 SAI 的 blend。
+	// 笔色整支不变，颜料通道只查一次表（PM_lut 一次查表 ~40µs，每批都查会拖慢走笔）。
+	if !m.brushKSS {
+		m.brushKS, m.brushLA = pigmentChannels(m.brush)
+		m.brushKSS = true
 	}
+	mixed := pigmentLerpK(straight, m.brush, m.brushKS, m.brushLA, blend)
 	var out [4]float64
+	outA := a * m.brushA
 	for i := 0; i < 3; i++ {
-		out[i] = cc[i] + (a*m.brush[i]-cc[i])*blend
+		out[i] = mixed[i] * outA
 	}
-	out[3] = a * m.brushA
+	out[3] = outA
 	if m.hasLast {
 		for i := 0; i < 4; i++ {
 			out[i] = m.last[i] + (out[i]-m.last[i])*m.keep
@@ -174,9 +196,9 @@ func (m *Mixer) paint(sm mixSample, n int, pressure float64) [4]float64 {
 
 // ---------- Stroke 的混合分支 ----------
 
-// mixMode 判断这支笔是不是混合画笔，且真的写图层。
+// mixMode 判断这支笔是不是混合/普通画笔的湿笔链路，且真的写图层。
 func (s *Stroke) mixMode() bool {
-	return s.Preset.Kind == BrushMixer && s.Dst != nil && s.Mix != nil
+	return s.Mix != nil && s.Dst != nil
 }
 
 // SetMix 打开混合分支（实时绘制与重绘都要先调它）。
@@ -278,13 +300,26 @@ func (s *Stroke) mixFlush(force bool) {
 }
 
 // mixBatch 落一批章：先取这批覆盖像素的画布平均色，再算颜料色，最后逐章 blend。
+// 普通画笔（Pure）跳过全部取样，成本就是一次覆盖率混合。
 func (s *Stroke) mixBatch(dabs []mixDab) {
 	dst := s.Dst
-	sm := s.sampleCanvas(dabs)
+	var sm mixSample
+	if s.Mix != nil && !s.Mix.params.Pure {
+		sm = s.sampleCanvas(dabs)
+	}
 	n := len(dabs)
 	paint := s.Mix.paint(sm, n, dabs[0].Pressure)
 	hard := clampF(s.Preset.Hardness, 0, 1)
 	for _, d := range dabs {
+		// 极细笔尖（1px）按像素中心采样会落在圆周外，整颗章一个像素都不上。
+		// 和 stampDisc 一样：r<0.75 直接落最近的像素。
+		if d.R < 0.75 {
+			x := int(math.Floor(d.X + 0.5))
+			y := int(math.Floor(d.Y + 0.5))
+			cov := clampF(d.Flow, 0.01, 1)
+			mixLayPixel(dst, x, y, cov, paint)
+			continue
+		}
 		soft := d.R*(1-hard) + 0.5
 		if soft < 0.5 {
 			soft = 0.5
@@ -407,16 +442,28 @@ func MixReplay(layer *Image, it *Item) Rect {
 	if it.MixSet {
 		p = MixParams{Blend: it.MixBlend, Dilution: it.MixDilution, Persistence: it.MixPersist}
 	}
+	return replayWetStroke(layer, it, p, BrushMixer)
+}
+
+// WetReplay 是普通画笔（墨水笔）的重放：同一串落章，只是不混色。
+func WetReplay(layer *Image, it *Item) Rect {
+	if layer == nil || !layer.Valid() || len(it.Points) == 0 {
+		return Rect{}
+	}
+	return replayWetStroke(layer, it, MixParams{Pure: true}, BrushInk)
+}
+
+func replayWetStroke(layer *Image, it *Item, p MixParams, kind BrushKind) Rect {
 	w := it.Width
 	if w < 1 {
 		w = 1
 	}
-	s := NewStroke(NewMask(1, 1), layer, 0, 0, BrushMixer, it.Color, w, PressureSettings{}, it.Seed)
+	s := NewStroke(NewMask(1, 1), layer, 0, 0, kind, it.Color, w, PressureSettings{}, it.Seed)
 	s.Opacity = float64(it.Alpha()) / 255
-	s.SetMix(p)
 	if s.Opacity <= 0 {
 		return Rect{}
 	}
+	s.Mix = NewMixer(p, it.Color)
 	var box Rect
 	prev := it.Points[0]
 	prevR := w / 2

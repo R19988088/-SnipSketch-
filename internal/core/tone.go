@@ -256,37 +256,33 @@ func byteOf(v float64) uint8 {
 	return uint8(v)
 }
 
-// strokeSegmentCover 把 a→b 的胶囊覆盖按最大值累进到 cov。
+// strokeSegmentCover 把 a→b 的胶囊覆盖写进 cov。
+// 直接按"像素到线段的距离"算，不再沿线撒一串圆章：半径沿投影参数线性插值，
+// 结果和撒章取最大值等价，但每个像素只算一次——长笔画从 O(步数×r²) 降到 O(面积)。
 func strokeSegmentCover(cov []float64, box Rect, a, b Pt, ra, rb float64) {
-	distAB := a.Dist(b)
-	steps := int(distAB) + 1
-	if steps > 512 {
-		steps = 512
-	}
-	for i := 0; i <= steps; i++ {
-		t := 0.0
-		if steps > 0 {
-			t = float64(i) / float64(steps)
-		}
-		p := Pt{lerp(a.X, b.X, t), lerp(a.Y, b.Y, t)}
-		r := lerp(ra, rb, t)
-		if r < 0.3 {
-			continue
-		}
-		x0 := maxInt(box.X, int(floor(p.X-r)))
-		y0 := maxInt(box.Y, int(floor(p.Y-r)))
-		x1 := mini(box.X+box.W, int(ceil(p.X+r)))
-		y1 := mini(box.Y+box.H, int(ceil(p.Y+r)))
-		for y := y0; y < y1; y++ {
-			for x := x0; x < x1; x++ {
-				dx := float64(x) + 0.5 - p.X
-				dy := float64(y) + 0.5 - p.Y
-				d := sqrt(dx*dx + dy*dy)
-				stroke := 1 - smoothstep(r-1, r+1, d)
-				if stroke <= 0 {
-					continue
-				}
-				idx := (y-box.Y)*box.W + (x - box.X)
+	abx := b.X - a.X
+	aby := b.Y - a.Y
+	len2 := abx*abx + aby*aby
+	for y := 0; y < box.H; y++ {
+		py := float64(box.Y+y) + 0.5
+		for x := 0; x < box.W; x++ {
+			px := float64(box.X+x) + 0.5
+			t := 0.0
+			if len2 > 1e-9 {
+				t = clampF(((px-a.X)*abx+(py-a.Y)*aby)/len2, 0, 1)
+			}
+			cx := a.X + abx*t
+			cy := a.Y + aby*t
+			r := ra + (rb-ra)*t
+			if r < 0.3 {
+				continue
+			}
+			dx := px - cx
+			dy := py - cy
+			d := sqrt(dx*dx + dy*dy)
+			stroke := 1 - smoothstep(r-1, r+1, d)
+			if stroke > 0 {
+				idx := y*box.W + x
 				if stroke > cov[idx] {
 					cov[idx] = stroke
 				}

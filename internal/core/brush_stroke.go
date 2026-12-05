@@ -72,7 +72,7 @@ type Stroke struct {
 
 func NewStroke(mask *Mask, dst *Image, offsetX, offsetY int, kind BrushKind, c Color, width float64, ps PressureSettings, seed uint32) *Stroke {
 	p := Preset(kind)
-	return &Stroke{
+	s := &Stroke{
 		Preset:     p,
 		Color:      c,
 		BaseWidth:  maxF(1, width),
@@ -85,6 +85,12 @@ func NewStroke(mask *Mask, dst *Image, offsetX, offsetY int, kind BrushKind, c C
 		PressureOn: true,
 		Opacity:    1,
 	}
+	// 普通画笔画（墨水笔）走"湿笔"链路：和混合画笔同一套落章/覆盖率/叠加，
+	// 只是不取画布色、不混色。这样两者手感一致，撤销重放也逐像素对得上。
+	if p.Kind == BrushInk {
+		s.Mix = NewMixer(MixParams{Pure: true}, c)
+	}
+	return s
 }
 
 func (s *Stroke) pressureActive() bool { return s.stab.Settings().Enabled } // Begin 落笔，返回需要重绘的区域（标注层坐标）。

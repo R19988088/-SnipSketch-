@@ -6,6 +6,8 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"runtime"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -125,6 +127,9 @@ type App struct {
 	// 液化期间的快照与位移场：一次拖动一套，收笔即释放。
 	liquifySnap  *core.Image
 	liquifyField *core.LiquifyField
+	// liqToneSnap 是网点层的拖动期快照：液化拖的时候网点跟着双线性走位，
+	// 提笔再用位移场把网点的几何重算回无损图样。
+	liqToneSnap *core.Image
 	// popupBox 记录上次画出的滑块面板区域，收起/移动时用来涂回背景。
 	popupBox core.Rect
 
@@ -491,7 +496,9 @@ func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
 		if a.stroke.LastSteps > 120 {
 			logPhase("steps=%d dirtyRects=%v", a.stroke.LastSteps, a.dirtyRects)
 		}
-		if a.curItem == nil || a.curItem.Tool != core.ToolMix {
+		// 湿笔（普通画笔 / 混合画笔）的节点由 Stroke 自己记（稳定器输出），
+		// 收笔时一次性填进 Item：手绘和撤销重绘必须用同一串节点，颜料才落得一样。
+		if a.stroke.Mix == nil {
 			a.appendStrokePointP(loc, a.stroke.LastDiameter(), pressure)
 		}
 		return
@@ -547,7 +554,7 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 		if dirty := a.stroke.End(core.PtPtr(a.toLocal(p)), pressure, nowMillis()); !dirty.Empty() {
 			a.Invalidate(dirty.Add(a.Sel.X, a.Sel.Y, 0, 0))
 		}
-		if a.curItem != nil && a.curItem.Tool == core.ToolMix {
+		if a.curItem != nil && a.stroke != nil && a.stroke.Mix != nil {
 			a.fillMixItem(a.stroke)
 		}
 		if a.curItem != nil && len(a.curItem.Points) > 0 {
@@ -579,9 +586,9 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 				// 先把"这支液化把已有网点推到哪儿"记下来，再落 Item：
 				// 网点不参与像素采样，靠这份几何映射被无损液化。
 				var toneWarp []core.ToneWarpEntry
-				var toneMoved core.Rect
+				var toneTiles *toneTileMask
 				if !a.liqDirty.Empty() {
-					toneWarp, toneMoved = a.captureToneWarp()
+					toneWarp, toneTiles = a.captureToneWarp()
 					a.curItem.ToneWarp = toneWarp
 				}
 				// 提笔提交：拖动期是廉价的双线性预览，这里用最终位移场把整段
@@ -593,11 +600,10 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 				}
 				a.Items = append(a.Items, *a.curItem)
 				a.Redo = nil
-				// 网点只重画"真正被推动的点"那一块：没被推过的网点一个像素都不碰，
-				// 短笔画也不用按笔刷半径三倍去铺一大片。
-				if a.Tone != nil && a.Tone.Valid() && !toneMoved.Empty() {
-					area := toneMoved.Expand(int(a.maxToneRadius()) + 3)
-					if box := a.renderToneBox(area); !box.Empty() {
+				// 网点只重画"真正被推动"的瓦片：没被推过的网点一个像素都不碰，
+				// 对角线的包围盒里大片空区也不会跟着重画。
+				if a.Tone != nil && a.Tone.Valid() && toneTiles != nil {
+					if box := a.renderToneTiles(toneTiles); !box.Empty() {
 						a.toneBox = a.toneUnionBox()
 						a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 					}
@@ -608,6 +614,7 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 			a.liqDirty = core.Rect{}
 			a.liquifySnap = nil
 			a.liquifyField = nil
+			a.liqToneSnap = nil
 			return
 		}
 		if a.curItem.Tool == core.ToolSelect {
@@ -737,28 +744,18 @@ func (a *App) toneWarpMap() map[uint64][]core.Pt {
 }
 
 // renderToneLayer 整层重算网点（撤销/重建/改网屏参数时用）。
-// 网点永远按几何重画，所以无损。
+// 网点永远按几何重画，所以无损；整层按 256px 瓦片并行，4K 下不再一条一条笔迹等。
 func (a *App) renderToneLayer() core.Rect {
 	if a.Tone == nil || !a.Tone.Valid() {
 		return core.Rect{}
 	}
 	warp := a.toneWarpMap()
+	draw := a.toneDrawList(warp)
 	a.Tone.Clear()
+	a.toneParallel(toneAllTiles(a.Tone.W, a.Tone.H), draw, false)
 	var box core.Rect
-	for i := range a.Items {
-		it := &a.Items[i]
-		if it.Tool != core.ToolTone || len(it.Points) == 0 {
-			continue
-		}
-		pts := it.Points
-		if mapped, ok := warp[it.Seq]; ok && len(mapped) == len(it.Points) {
-			pts = mapped
-		}
-		copyIt := *it
-		copyIt.Points = pts
-		core.RenderItem(&copyIt, a.Tone, a.Src, a.TextR)
-		it.Box = copyIt.Box
-		box = unionBox(box, copyIt.Box)
+	for _, d := range draw {
+		box = unionBox(box, d.box)
 	}
 	return box
 }
@@ -767,15 +764,19 @@ func (a *App) renderToneLayer() core.Rect {
 // 裁剪到这块重画。液化提笔后网点只动了一小块，整层重建等于白白重画全图——
 // 这就是"液化网点部分很卡"的根。
 func (a *App) renderToneBox(area core.Rect) core.Rect {
-	if a.Tone == nil || !a.Tone.Valid() || area.Empty() {
-		return core.Rect{}
-	}
-	area = area.Intersect(a.Tone.Bounds())
-	if area.Empty() {
-		return core.Rect{}
-	}
-	a.Tone.ClearRect(area)
-	warp := a.toneWarpMap()
+	return a.renderToneArea(area, a.toneDrawList(a.toneWarpMap()))
+}
+
+// toneDraw 是一条网点 Item 在"当前映射几何"下的绘制数据：点、包围盒都算好一次，
+// 分瓦片重画时不再重复算 Bounds / 查映射（一屏几千个点，重复算就是几千倍）。
+type toneDraw struct {
+	it  *core.Item
+	pts []core.Pt
+	box core.Rect
+}
+
+func (a *App) toneDrawList(warp map[uint64][]core.Pt) []toneDraw {
+	var list []toneDraw
 	for i := range a.Items {
 		it := &a.Items[i]
 		if it.Tool != core.ToolTone || len(it.Points) == 0 {
@@ -787,13 +788,191 @@ func (a *App) renderToneBox(area core.Rect) core.Rect {
 		}
 		copyIt := *it
 		copyIt.Points = pts
-		it.Box = core.ToneBounds(&copyIt) // 几何变了，Box 跟着重算
-		if it.Box.Intersect(area).Empty() {
+		it.Box = core.ToneBounds(&copyIt)
+		list = append(list, toneDraw{it: it, pts: pts, box: it.Box})
+	}
+	return list
+}
+
+// toneDrawTile 在一个瓦片里重放所有相交的网点。瓦片之间像素不重叠，
+// 所以多个瓦片可以并行画（picSSS 的液化也是丢到 worker 线程上做）。
+func (a *App) toneDrawTile(tile core.Rect, draw []toneDraw) {
+	for _, d := range draw {
+		if d.box.Intersect(tile).Empty() {
 			continue
 		}
-		core.ToneApplyClip(a.Tone, pts, it.Widths, core.ItemToneProfile(it), it.Color, area)
+		core.ToneApplyClip(a.Tone, d.pts, d.it.Widths, core.ItemToneProfile(d.it), d.it.Color, tile)
+	}
+}
+
+// toneParallel 按瓦片并行重画网点：每个瓦片先清空（clear=true）再重放。
+func (a *App) toneParallel(tiles []core.Rect, draw []toneDraw, clear bool) {
+	if a.Tone == nil || len(tiles) == 0 {
+		return
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers > len(tiles) {
+		workers = len(tiles)
+	}
+	if workers <= 1 {
+		for _, t := range tiles {
+			if clear {
+				a.Tone.ClearRect(t)
+			}
+			a.toneDrawTile(t, draw)
+		}
+		return
+	}
+	jobs := make(chan core.Rect)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for t := range jobs {
+				if clear {
+					a.Tone.ClearRect(t)
+				}
+				a.toneDrawTile(t, draw)
+			}
+		}()
+	}
+	for _, t := range tiles {
+		jobs <- t
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+// toneAllTiles 返回整层按 256px 切出来的瓦片（整层重建用）。
+func toneAllTiles(w, h int) []core.Rect {
+	const size = 256
+	cols := (w + size - 1) / size
+	rows := (h + size - 1) / size
+	tiles := make([]core.Rect, 0, cols*rows)
+	for ty := 0; ty < rows; ty++ {
+		for tx := 0; tx < cols; tx++ {
+			r := core.Rect{X: tx * size, Y: ty * size, W: size, H: size}.Intersect(core.Rect{X: 0, Y: 0, W: w, H: h})
+			if !r.Empty() {
+				tiles = append(tiles, r)
+			}
+		}
+	}
+	return tiles
+}
+
+// renderToneArea 是 renderToneBox 的本体，draw 由调用方算好，避免多块重画时反复扫 Items。
+func (a *App) renderToneArea(area core.Rect, draw []toneDraw) core.Rect {
+	if a.Tone == nil || !a.Tone.Valid() || area.Empty() {
+		return core.Rect{}
+	}
+	area = area.Intersect(a.Tone.Bounds())
+	if area.Empty() {
+		return core.Rect{}
+	}
+	a.Tone.ClearRect(area)
+	for _, d := range draw {
+		if d.box.Intersect(area).Empty() {
+			continue
+		}
+		core.ToneApplyClip(a.Tone, d.pts, d.it.Widths, core.ItemToneProfile(d.it), d.it.Color, area)
 	}
 	return area
+}
+
+// toneTileSize 是网点局部重画的瓦片尺寸。液化一次拖动只碰一条窄带，
+// 按瓦片重画能跳过包围盒里大片没动过的网点。
+const toneTileSize = 128
+
+type toneTileMask struct {
+	w, h       int
+	cols, rows int
+	bits       []bool
+}
+
+func newToneTileMask(w, h int) *toneTileMask {
+	cols := (w + toneTileSize - 1) / toneTileSize
+	rows := (h + toneTileSize - 1) / toneTileSize
+	if cols < 1 {
+		cols = 1
+	}
+	if rows < 1 {
+		rows = 1
+	}
+	return &toneTileMask{w: w, h: h, cols: cols, rows: rows, bits: make([]bool, cols*rows)}
+}
+
+// mark 把以 (cx,cy) 为心、半径 r 的方块覆盖到的瓦片都打上标记。
+// 网点点被推到新位置后，旧位置和新位置两侧都要重画（清掉旧墨、补上新墨）。
+func (m *toneTileMask) mark(cx, cy, r float64) {
+	if m == nil {
+		return
+	}
+	x0 := int(math.Floor((cx - r) / toneTileSize))
+	x1 := int(math.Floor((cx + r) / toneTileSize))
+	y0 := int(math.Floor((cy - r) / toneTileSize))
+	y1 := int(math.Floor((cy + r) / toneTileSize))
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 >= m.cols {
+		x1 = m.cols - 1
+	}
+	if y1 >= m.rows {
+		y1 = m.rows - 1
+	}
+	for ty := y0; ty <= y1; ty++ {
+		for tx := x0; tx <= x1; tx++ {
+			m.bits[ty*m.cols+tx] = true
+		}
+	}
+}
+
+func (m *toneTileMask) empty() bool {
+	if m == nil {
+		return true
+	}
+	for _, on := range m.bits {
+		if on {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *toneTileMask) rectAt(i int) core.Rect {
+	tx := i % m.cols
+	ty := i / m.cols
+	r := core.Rect{X: tx * toneTileSize, Y: ty * toneTileSize, W: toneTileSize, H: toneTileSize}
+	return r.Intersect(core.Rect{X: 0, Y: 0, W: m.w, H: m.h})
+}
+
+// renderToneTiles 只重画被标记的瓦片：液化提笔时这是"网点部分"的主要开销路径。
+// 瓦片丢给多个 worker 并行画（像素互不重叠），4K 下网点多的场景能快几倍。
+func (a *App) renderToneTiles(m *toneTileMask) core.Rect {
+	if m == nil || m.empty() {
+		return core.Rect{}
+	}
+	warp := a.toneWarpMap()
+	draw := a.toneDrawList(warp)
+	var tiles []core.Rect
+	for i, on := range m.bits {
+		if on {
+			tiles = append(tiles, m.rectAt(i))
+		}
+	}
+	a.toneParallel(tiles, draw, true)
+	var box core.Rect
+	for _, t := range tiles {
+		box = unionBox(box, t)
+	}
+	return box
 }
 
 // maxToneRadius 返回所有网点里最大的点半径，用来给"只重画一块"的裁剪区留边。
@@ -831,13 +1010,17 @@ func (a *App) toneUnionBox() core.Rect {
 // captureToneWarp 把当前液化位移场记到每颗已有网点的几何上。
 // 同时返回"真正被推动的那些网点点"的包围盒——液化只重画这一小块，
 // 而不是拿整段液化区域去重画网点（那是主要耗时）。
-func (a *App) captureToneWarp() ([]core.ToneWarpEntry, core.Rect) {
+func (a *App) captureToneWarp() ([]core.ToneWarpEntry, *toneTileMask) {
 	if a.liquifyField == nil || a.Tone == nil {
-		return nil, core.Rect{}
+		return nil, nil
 	}
 	warp := a.toneWarpMap()
 	var out []core.ToneWarpEntry
-	var moved core.Rect
+	var tiles *toneTileMask
+	if a.Tone.Valid() {
+		tiles = newToneTileMask(a.Tone.W, a.Tone.H)
+	}
+	anyMoved := false
 	for i := range a.Items {
 		it := &a.Items[i]
 		if it.Tool != core.ToolTone || len(it.Points) == 0 {
@@ -853,8 +1036,13 @@ func (a *App) captureToneWarp() ([]core.ToneWarpEntry, core.Rect) {
 			pts[k] = a.liquifyField.MapPoint(base[k])
 			if pts[k] != base[k] {
 				any = true
-				moved = unionBox(moved, core.Rect{X: int(base[k].X), Y: int(base[k].Y), W: 1, H: 1})
-				moved = unionBox(moved, core.Rect{X: int(pts[k].X), Y: int(pts[k].Y), W: 1, H: 1})
+				anyMoved = true
+				r := it.Width / 2
+				if k < len(it.Widths) && it.Widths[k] > 0 {
+					r = it.Widths[k] / 2
+				}
+				tiles.mark(base[k].X, base[k].Y, r+2)
+				tiles.mark(pts[k].X, pts[k].Y, r+2)
 			}
 		}
 		if !any {
@@ -862,7 +1050,10 @@ func (a *App) captureToneWarp() ([]core.ToneWarpEntry, core.Rect) {
 		}
 		out = append(out, core.ToneWarpEntry{Seq: it.Seq, Points: pts})
 	}
-	return out, moved
+	if !anyMoved {
+		return nil, nil
+	}
+	return out, tiles
 }
 
 func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
@@ -959,6 +1150,8 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 			Brush:   a.Tool.BrushKind(),
 			Seed:    rand.Uint32(),
 			Opacity: a.Opacity,
+			// 普通画笔走湿笔链路（和混合画笔同一套落章，只是不混色）。
+			Wet: a.Tool == core.ToolPen,
 		}
 		a.curItem = item
 		if a.mask == nil || a.mask.W != a.Sel.W || a.mask.H != a.Sel.H {
@@ -1011,6 +1204,11 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		// picSSS 的液化以"液化开始时的画面"为源，跨整次拖动累积一张位移场
 		a.liquifySnap = a.Layer.Clone()
 		a.liquifyField = core.NewLiquifyField(a.Layer.W, a.Layer.H)
+		if a.Tone != nil && a.Tone.Valid() {
+			a.liqToneSnap = a.Tone.Clone()
+		} else {
+			a.liqToneSnap = nil
+		}
 		a.toneBox = a.toneUnionBox()
 		// 拖动期的预览会一直覆盖 Layer，提笔才按快照重画一次。
 		a.liqDirty = core.Rect{}
@@ -1167,7 +1365,13 @@ func (a *App) updateLiquify(p core.Pt) {
 		// 提笔时再用最终位移场做一次 Catmull-Rom 提交（WarpRect）。
 		box := a.liquifyField.Step(a.liquifySnap, a.Layer, cx, cy, radius, 0, stepX, stepY, still, mode, true)
 		if !box.Empty() {
-			a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
+			// 网点和图层走同一套位移：拖动期网点从快照双线性跟手，
+			// 否则图像在动、网点钉在原地，松手才"跳"过去。
+			if a.liqToneSnap != nil {
+				a.liquifyField.WarpRectFast(a.liqToneSnap, a.Tone, box)
+			}
+			// 逐块报脏，不并包围盒：一次长拖的包围盒会越滾越大，每帧都重合成一大片。
+			a.InvalidateRaw(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 			a.dragBox = unionBox(a.dragBox, box)
 			a.liqDirty = unionBox(a.liqDirty, box)
 			a.curItem.Box = a.dragBox

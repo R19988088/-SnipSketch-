@@ -39,18 +39,23 @@ func TestMixOnEmptyCanvasPaintsBrushColor(t *testing.T) {
 	}
 }
 
-// 已经有蓝色底的地方，混色笔要把红和蓝搅在一起（三个通道都不再是纯色）。
+// 已经有蓝色底的地方，混色笔要把红和蓝搅在一起：PM_lut 的颜料混色
+// 结果比线性插值更暗、更"脏"，红蓝会落成偏紫的深色，而不是纯红或纯蓝。
 func TestMixPicksUpCanvasColor(t *testing.T) {
 	im := NewImage(60, 60)
 	im.Fill(RGB(20, 40, 200))
 	it := mixItem([]Pt{{18, 30}, {42, 30}}, 14, RGB(220, 40, 40), DefaultMixParams())
 	MixReplay(im, it)
 	c := im.At(30, 30)
-	if c.B < 100 {
-		t.Fatalf("画布蓝没被带起来: %v", c)
+	if c.R < 40 || c.B < 60 {
+		t.Fatalf("红蓝没有搅成紫色: %v", c)
 	}
-	if c.R < 80 {
-		t.Fatalf("笔色红没落下去: %v", c)
+	if c.B >= 190 || c.R >= 190 {
+		t.Fatalf("还是纯色，没有混色: %v", c)
+	}
+	// 颜料混色会压暗：结果应比线性混色暗一截。
+	if c.B > 150 {
+		t.Fatalf("结果不像颜料混色（太亮太蓝）: %v", c)
 	}
 }
 

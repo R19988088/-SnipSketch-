@@ -207,6 +207,9 @@ type Item struct {
 	MixDilution float64
 	MixPersist  float64
 	MixSet      bool
+	// Wet 为真时普通画笔记的是湿笔（和混合画笔同一条落章链路，只是不混色），
+	// 重放走 WetReplay；false 是旧遮罩链路。
+	Wet bool
 	// Pressures 记录混合画笔每个节点的压感：混色按压力缩放，重放必须用同一组压力，
 	// 否则撤销重绘时同一笔的颜色会跑偏。
 	Pressures []float64
@@ -313,7 +316,11 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 	case ToolArrow:
 		drawArrow(layer, it.Start, it.End, maxF(1, it.Width), it.Color)
 	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
-		RenderStrokeItem(layer, it)
+		if it.Tool == ToolPen && it.Wet {
+			it.Box = WetReplay(layer, it)
+		} else {
+			RenderStrokeItem(layer, it)
+		}
 	case ToolMix:
 		it.Box = MixReplay(layer, it)
 	case ToolTone:

@@ -15,6 +15,9 @@ type LiquifyField struct {
 	W, H int
 	Dx   []float32
 	Dy   []float32
+	// 临时场缓冲复用：一次拖动每帧都要一张 (2r+pad)² 的临时场，
+	// 每次 new 几百 KB 会把 GC 拖进来（拖动期掉帧的元凶之一）。
+	scratchX, scratchY []float32
 }
 
 func NewLiquifyField(w, h int) *LiquifyField {
@@ -66,8 +69,13 @@ func (f *LiquifyField) AccStep(cx, cy, radius, hardRadius, dx, dy, strength floa
 		return Rect{}
 	}
 	// 1) 更新位移场：旧场双线性采样 + 增量，长度钳制。
-	ndx := make([]float32, (x1-x0)*(y1-y0))
-	ndy := make([]float32, (x1-x0)*(y1-y0))
+	n := (x1 - x0) * (y1 - y0)
+	if cap(f.scratchX) < n {
+		f.scratchX = make([]float32, n)
+		f.scratchY = make([]float32, n)
+	}
+	ndx := f.scratchX[:n]
+	ndy := f.scratchY[:n]
 	rowW := x1 - x0
 	for y := y0; y < y1; y++ {
 		for x := x0; x < x1; x++ {
@@ -129,15 +137,18 @@ func (f *LiquifyField) Step(snap, dst *Image, cx, cy, radius, hardRadius, dx, dy
 		return Rect{}
 	}
 	for y := box.Y; y < box.Y+box.H; y++ {
+		base := y * f.W
 		for x := box.X; x < box.X+box.W; x++ {
-			idx := y*f.W + x
+			idx := base + x
 			sx := float64(x) + 0.5 + float64(f.Dx[idx])
 			sy := float64(y) + 0.5 + float64(f.Dy[idx])
+			var c Color
 			if fast {
-				dst.Set(x, y, sampleBilinear(snap, sx, sy))
-				continue
+				c = sampleBilinear(snap, sx, sy)
+			} else {
+				c = sampleCatmullRom(snap, sx, sy)
 			}
-			dst.Set(x, y, sampleCatmullRom(snap, sx, sy))
+			dst.Pix[idx] = uint32(c.A)<<24 | uint32(c.R)<<16 | uint32(c.G)<<8 | uint32(c.B)
 		}
 	}
 	return box
@@ -175,6 +186,32 @@ func sampleBilinear(im *Image, x, y float64) Color {
 		return uint8(v)
 	}
 	return Color{R: mix(16), G: mix(8), B: mix(0), A: mix(24)}
+}
+
+// WarpRectFast 是 WarpRect 的预览版：双线性采样，只用于拖动期跟手，
+// 提笔时仍由 WarpRect 用 Catmull-Rom 覆盖成成品。
+func (f *LiquifyField) WarpRectFast(snap, dst *Image, box Rect) Rect {
+	if snap == nil || dst == nil || !snap.Valid() || snap.W != f.W || snap.H != f.H {
+		return Rect{}
+	}
+	box = box.Intersect(dst.Bounds())
+	if box.Empty() {
+		return Rect{}
+	}
+	for y := box.Y; y < box.Y+box.H; y++ {
+		base := y * f.W
+		for x := box.X; x < box.X+box.W; x++ {
+			idx := base + x
+			dx := float64(f.Dx[idx])
+			dy := float64(f.Dy[idx])
+			if dx == 0 && dy == 0 {
+				continue
+			}
+			c := sampleBilinear(snap, float64(x)+0.5+dx, float64(y)+0.5+dy)
+			dst.Pix[idx] = uint32(c.A)<<24 | uint32(c.R)<<16 | uint32(c.G)<<8 | uint32(c.B)
+		}
+	}
+	return box
 }
 
 // WarpRect 用最终位移场把 box 内的像素从快照重新采一遍（Catmull-Rom，高质量）。

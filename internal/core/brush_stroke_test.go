@@ -19,8 +19,8 @@ func TestTinyPressureStaysVisible(t *testing.T) {
 			t.Fatalf("%s 最轻压力笔径 %.3f，应为 1px", Preset(kind).Name, s.LastDiameter())
 		}
 		visible := false
-		for _, v := range m.Cov {
-			if v > 0 {
+		for _, v := range dst.Pix {
+			if v>>24 != 0 {
 				visible = true
 				break
 			}
@@ -45,7 +45,7 @@ func TestHugeJumpStaysCheap(t *testing.T) {
 	if elapsed > 30*time.Millisecond {
 		t.Fatalf("一次大跳跃耗时 %v，超过预算", elapsed)
 	}
-	if m.Cov[0] == 0 {
+	if dst.Pix[0]>>24 == 0 {
 		t.Fatal("落笔点应该被画上")
 	}
 }
@@ -64,17 +64,18 @@ func TestNonFiniteInputIsIgnored(t *testing.T) {
 // 正常移动仍然要连续，不能因为限步而断线。
 func TestNormalStrokeStaysContinuous(t *testing.T) {
 	m := NewMask(256, 64)
-	s := NewStroke(m, NewImage(256, 64), 0, 0, BrushInk, RGBA(0, 0, 0, 255), 6, DefaultPressureSettings(), 3)
+	dst := NewImage(256, 64)
+	s := NewStroke(m, dst, 0, 0, BrushInk, RGBA(0, 0, 0, 255), 6, DefaultPressureSettings(), 3)
 	s.Begin(Pt{10, 32}, 0.5, 0)
 	for i := 0; i < 8; i++ {
 		s.Move(Pt{200, 32}, 0.9, int64(20+i*8))
 	}
 	// 起笔处有收尖（taper），从 20px 之后检查连续性
 	for x := 20; x < 198; x++ {
-		if m.At(x, 32) == 0 {
+		if dst.Pix[32*dst.W+x]>>24 == 0 {
 			vals := ""
 			for xx := maxInt(16, x-4); xx <= x+4 && xx < m.W; xx++ {
-				vals += itoa(xx) + ":" + itoa(int(m.At(xx, 32))) + " "
+				vals += itoa(xx) + ":" + itoa(int(dst.Pix[32*dst.W+xx]>>24)) + " "
 			}
 			t.Fatalf("x=%d 处断线了 (%s)", x, vals)
 		}
