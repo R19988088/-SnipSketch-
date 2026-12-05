@@ -61,3 +61,17 @@ func TestTriangleShortSegmentsStillPaint(t *testing.T) {
 		t.Fatal("宽三角笔的小步移动没有走到中段")
 	}
 }
+
+// 重绘的起始章必须用第一个节点的宽度。起笔压力是 0.01 时第一颗章很细，
+// 若用最后一个节点的宽度重建，撤销后起笔会突然变成整条粗笔。
+func TestWetReplayUsesFirstWidth(t *testing.T) {
+	im := NewImage(200, 200)
+	it := Item{Tool: ToolPen, Brush: BrushInk, Color: RGB(0, 0, 0), Width: 200, Opacity: 1, Tip: 0}
+	it.Points = []Pt{{100, 100}, {100, 100}}
+	it.Widths = []float64{2, 200}
+	it.Pressures = []float64{0.01, 1}
+	WetReplay(im, &it)
+	if im.At(100, 90).A != 0 {
+		t.Fatal("重绘起始章用了最后一个节点的宽度，起笔被放大")
+	}
+}

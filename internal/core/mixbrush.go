@@ -599,10 +599,10 @@ func replayWetStroke(layer *Image, it *Item, p MixParams, kind BrushKind) Rect {
 	var box Rect
 	prev := it.Points[0]
 	prevR := w / 2
-	for i := 0; i < len(it.Widths); i++ {
-		if it.Widths[i] > 0 {
-			prevR = it.Widths[i] / 2
-		}
+	// 起始章用第一个节点的宽度，不能用最后一个：压力起笔可能只有 1%，
+	// 若用最后一颗的宽度重建，手绘很细的起笔撤销后会变成整条粗笔。
+	if len(it.Widths) > 0 && it.Widths[0] > 0 {
+		prevR = it.Widths[0] / 2
 	}
 	prevP := 1.0
 	if len(it.Pressures) > 0 {

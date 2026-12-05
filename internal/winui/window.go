@@ -24,6 +24,9 @@ const (
 	wmActivate   = 0x0006
 	wmClose      = 0x0010
 	gwlpUserData = -21
+	// penFirstDabPressure 是数位板每次落笔第一针的固定压力。
+	// 驱动/指针 API 的首个按下包压力经常是 0 或滞后值，不能拿它定第一颗章。
+	penFirstDabPressure = 0.01
 )
 
 // pendingOutputs 记录还在后台写剪贴板/存盘的任务。窗口消息循环退出前必须等它们写完，
@@ -778,15 +781,11 @@ func (w *Window) pollWintab() bool {
 //  1. WinTab 可用（送过带压的按下包）→ 只认 WinTab，绝不和 Ink 混用；
 //  2. WinTab 断流 → 先主动读一次队列，仍没有就保持上一次压力；
 //  3. WinTab 从没送过按下包（驱动不支持 / 没设备）→ 用 Ink 的压力；
-//  4. 都没有 → 笔 0.05 起笔，鼠标满压。
+//  4. 都没有 → 笔 0.05 起笔；鼠标恒为 100%。
 func (w *Window) penPressure(pen bool, ink float64, inkOK bool) (float64, string) {
 	if !pen {
-		// 笔按下时驱动会成对地发鼠标消息，这时沿用笔压，避免把笔迹压成满宽。
-		// 必须要求"这一帧的压力也非零"：笔只是悬停在板子上时 wtDown 可能仍为 1，
-		// 只看 wtDown 会让鼠标笔画莫名变细。
-		if w.wtCtx != 0 && w.wtFresh() && w.wtDown && w.wtPressure > 0 && w.penHas {
-			return w.penLast, "WT"
-		}
+		// 鼠标没有压感，绘制一律 100%。不能沿用 WinTab 的上一包压力：
+		// 笔刚离开/悬停时 wtDown、wtPressure 可能还是旧值，会让随后鼠标笔画莫名变细。
 		return 1, "鼠标"
 	}
 	if w.wtCtx != 0 {
@@ -815,6 +814,19 @@ func (w *Window) penPressure(pen bool, ink float64, inkOK bool) (float64, string
 		return 0.05, "WT·无包"
 	}
 	return 1, "无压"
+}
+
+// firstDabPressure 给每一笔的第一针定压：数位板固定 0.01，鼠标/触摸固定 100%。
+// 首个 pointer/WT 包经常是 0 或滞后压力，直接用会把起笔压成满宽或随机宽度；
+// 这里只改按下这一帧，后续移动/抬笔仍然用真实压力。
+func firstDabPressure(pen bool, message uintptr, pressure float64) float64 {
+	if !pen {
+		return 1
+	}
+	if message == wmPointerDown {
+		return penFirstDabPressure
+	}
+	return pressure
 }
 
 func (w *Window) handlePointer(message, wParam uintptr) bool {
@@ -849,6 +861,7 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	}
 	// 取压只有这一处：WinTab 优先、断流保持、没 WT 才用 Ink。
 	pressure, src := w.penPressure(isPen, ink, hasPressure)
+	pressure = firstDabPressure(isPen, message, pressure)
 	w.app.PenSource = src
 	// 只有"接触/按下/抬笔"的指针事件才参与鼠标消息去重。
 	// 笔悬停、鼠标悬停都会持续发 WM_POINTERUPDATE；如果连悬停也刷新 lastPointerAt，
