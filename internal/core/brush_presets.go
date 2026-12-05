@@ -106,11 +106,11 @@ func Preset(k BrushKind) BrushPreset {
 }
 
 // SizeForPressure 返回压力下的实际直径。
-// 压感设备的最轻一档并不为 0（WinTab 实测常是 0.02~0.05），
-// 所以先把 0..PressureFloor 压成 0，再把剩余压力映射到 1px..标称直径。
-// 否则大笔径下最轻一档仍会算出 3~6px，用户看到的就是"最小压力不是 1px"。
-const PressureFloor = 0.06
-
+//
+// 压力整形只有一处：Stabilizer 里的死区 + SAI 曲线（PressureSettings）。
+// 这里只做 0..1 → 1px..标称直径 的幂映射，不再二次切掉一段压力。
+// 旧实现额外按 PressureFloor(0.06) 再切一刀，等于同一段低压力被吞两次：
+// 0.06~0.15 的笔压几乎不改变笔径，稍一用力又直接跳到中段，看起来就是"压力不稳"。
 func (b BrushPreset) SizeForPressure(pressure, base float64) float64 {
 	pressure = clampF(pressure, 0, 1)
 	if pressure <= 0 {
@@ -123,12 +123,7 @@ func (b BrushPreset) SizeForPressure(pressure, base float64) float64 {
 	if maxW < 1 {
 		maxW = 1
 	}
-	t := (pressure - PressureFloor) / (1 - PressureFloor)
-	if t < 0 {
-		t = 0
-	}
-	t = pow(t, b.SizeGamma)
-	return 1 + (maxW-1)*t
+	return 1 + (maxW-1)*pow(pressure, b.SizeGamma)
 }
 
 // FlowForPressure 返回压力下的单次覆盖率（0..1）。

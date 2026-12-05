@@ -192,10 +192,39 @@ type wtRawPacket struct {
 	Valid    bool
 }
 
-// wtReadPacket 读 WinTab 包，返回最新那一包的原始字段。
+// wtDecodePacket 把驱动写进缓冲区的一包拆成原始字段。
 // 缓冲区给足 256 字节：部分驱动会按完整 PACKET 结构写入，忽略 lcPktData 的裁剪，
 // 只按 20 字节接收会被写穿栈，表现为消息循环卡死。
-//
+func wtDecodePacket(buf *byte) wtRawPacket {
+	pkt := (*wtPacket)(unsafe.Pointer(buf))
+	raw := wtRawPacket{}
+	raw.Words = *(*[16]uint32)(unsafe.Pointer(buf))
+	raw.Status = pkt.Status
+	raw.Buttons = pkt.Buttons
+	raw.X = pkt.X
+	raw.Y = pkt.Y
+	// 实测 Wacom 驱动的私有包：w7 是笔尖接触位，w11 才是压力（0..32767，悬停为 0）。
+	// w4 恒 13696 是笔尖到板的距离，不是压力。
+	raw.Pressure = raw.Words[11]
+	raw.Valid = true
+	return raw
+}
+
+// wtLatestPacket 只读最近一个包（一次 WTPacket），用于 WinTab 断流时补采。
+// 正常作画仍由 WT 消息驱动，不去抢队列里的包。
+func wtLatestPacket(ctx uintptr) wtRawPacket {
+	if ctx == 0 {
+		return wtRawPacket{}
+	}
+	var buf [256]byte
+	r, _, _ := pWTPacket.Call(ctx, 0, uintptr(unsafe.Pointer(&buf[0])))
+	if r == 0 {
+		return wtRawPacket{}
+	}
+	return wtDecodePacket(&buf[0])
+}
+
+// wtReadPacket 读 WinTab 包，返回最新那一包的原始字段。
 // 排空最近几个包：一次下笔会在队列里堆好几包，每个 WT 消息只对应其中一个，
 // 只读消息自带的那一个会落后在悬停包上。次数必须很小——WTPacket 单次约 0.4ms，
 // 排 32 个会让每条 WT 消息卡 12ms，笔迹直接拖不动。
@@ -211,16 +240,7 @@ func wtReadPacket(ctx, serial uintptr) wtRawPacket {
 		if r == 0 {
 			break
 		}
-		pkt := (*wtPacket)(unsafe.Pointer(&buf[0]))
-		best.Words = *(*[16]uint32)(unsafe.Pointer(&buf[0]))
-		best.Status = pkt.Status
-		best.Buttons = pkt.Buttons
-		best.X = pkt.X
-		best.Y = pkt.Y
-		// 实测 Wacom 驱动的私有包：w7 是笔尖接触位，w11 才是压力（0..32767，悬停为 0）。
-		// w4 恒 13696 是笔尖到板的距离，不是压力。
-		best.Pressure = best.Words[11]
-		best.Valid = true
+		best = wtDecodePacket(&buf[0])
 		got = true
 	}
 	if got {
@@ -230,16 +250,7 @@ func wtReadPacket(ctx, serial uintptr) wtRawPacket {
 	if r == 0 {
 		return wtRawPacket{}
 	}
-	pkt := (*wtPacket)(unsafe.Pointer(&buf[0]))
-	raw := wtRawPacket{}
-	raw.Words = *(*[16]uint32)(unsafe.Pointer(&buf[0]))
-	raw.Status = pkt.Status
-	raw.Buttons = pkt.Buttons
-	raw.X = pkt.X
-	raw.Y = pkt.Y
-	raw.Pressure = raw.Words[11]
-	raw.Valid = true
-	return raw
+	return wtDecodePacket(&buf[0])
 }
 
 // wtPressureMax 是设备压力轴的最大值，由 wtOpen 从 DVC_NPRESSURE 读回（这台 Wacom 是 32767）。

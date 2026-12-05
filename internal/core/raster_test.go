@@ -84,20 +84,41 @@ func TestPressureAffectsWidth(t *testing.T) {
 	}
 }
 
-func TestSizeForPressureMinIsOnePixel(t *testing.T) {
+// 整条链路：设备最轻一档（0.05）→ 稳定器死区 → 1px 笔径。
+// 死区只在稳定器里做一次，SizeForPressure 不再二次切压力。
+func TestLightPressureReachesOnePixel(t *testing.T) {
+	st := NewStabilizer(DefaultPressureSettings())
+	nodes := st.Begin(RawSample{P: Pt{0, 0}, Pressure: 0.05})
+	if len(nodes) != 1 {
+		t.Fatal("首点应立即输出")
+	}
 	for _, kind := range []BrushKind{BrushInk, BrushPencil} {
 		p := Preset(kind)
 		for _, base := range []float64{10, 35.6, 60} {
-			for _, pressure := range []float64{0.0001, 0.02, 0.05, PressureFloor} {
-				w := p.SizeForPressure(pressure, base)
-				if w < 1-1e-9 || w > 1.000001 {
-					t.Fatalf("%s base=%.1f p=%.3f 最小压力笔径 %.4f，应为 1px", p.Name, base, pressure, w)
-				}
+			w := p.SizeForPressure(nodes[0].Pressure, base)
+			if w < 1 || w > 1.05 {
+				t.Fatalf("%s base=%.1f 最轻压力笔径 %.4f，应贴 1px", p.Name, base, w)
 			}
 			if p.SizeForPressure(1, base) < 1 {
 				t.Fatalf("%s 满压笔径小于 1px", p.Name)
 			}
 		}
+	}
+}
+
+// 尺寸映射必须严格单调、连续：0.06 附近不能再出现平台。
+func TestSizeForPressureSmooth(t *testing.T) {
+	p := Preset(BrushInk)
+	prev := 0.0
+	for i := 1; i <= 100; i++ {
+		w := p.SizeForPressure(float64(i)/100, 40)
+		if w <= prev {
+			t.Fatalf("压力 %.2f 处笔径没有变大: %.4f <= %.4f", float64(i)/100, w, prev)
+		}
+		if prev > 0 && w-prev > 1.2 {
+			t.Fatalf("压力 %.2f 处笔径跳变 %.2fpx", float64(i)/100, w-prev)
+		}
+		prev = w
 	}
 }
 

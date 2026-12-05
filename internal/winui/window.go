@@ -76,8 +76,17 @@ type Window struct {
 	wtPressure    float64
 	wtAt          time.Time
 	wtDown        bool
-	toast         string
-	toastUntil    time.Time
+	// wtSeenDown 记录 WinTab 是否真的送过带压力的按下包。
+	// 一旦送过，压力就只认 WinTab，不再和 Ink 的量程混着用：
+	// 两套 0..1 归一化（1024 / 32767）拼在同一条笔迹里，换源就是一次跳变。
+	wtSeenDown bool
+	// penLast/penHas 是本次笔画保持的上一次压力。WinTab 断流时沿用它，
+	// 绝不塌到兜底值——旧实现里"断流返回 0.05"正是笔迹忽粗忽细的直接原因。
+	penLast    float64
+	penHas     bool
+	strokeOn   bool
+	toast      string
+	toastUntil time.Time
 	// toastNext 是后台线程要回主线程显示的那句话；锁只保护这一个字段。
 	toastMu   sync.Mutex
 	toastNext string
@@ -701,37 +710,42 @@ func (w *Window) notePenSample(pen pointerPenInfo, mask uint32, pressure float64
 	}
 }
 
-// handleWintab 收一个 WinTab 包。压力为 0 且笔尖抬起视为笔已离开，清掉陈旧值。
+// handleWintab 收一个 WinTab 包。
 func (w *Window) handleWintab(serial uintptr) {
 	done := traceEnter("handleWintab")
 	defer done()
 	raw := wtReadPacket(w.wtCtx, serial)
 	if !raw.Valid {
-		w.wtPressure = 0
-		w.wtAt = time.Time{}
-		w.wtDown = false
+		// 读不到包只说明"这一帧没有新包"，不代表笔离开了。
+		// 旧实现把状态整个清掉，结果每个空包都会让下一次取压掉进兜底值。
 		return
 	}
+	w.applyWintab(raw)
+}
+
+// applyWintab 把一包原始数据写进压力状态。所有来源（消息、主动轮询）都走这里。
+func (w *Window) applyWintab(raw wtRawPacket) {
 	p := wtNormalize(raw.Pressure)
-	// Wacom 实测：w7 是笔尖接触位（悬停 0、按下 1），w1 的 buttons 恒 0。
-	down := raw.Words[7]&1 != 0 || raw.Buttons&1 != 0
+	// Wacom 实测：w7 是笔尖接触位（悬停 0、按下 1）。
+	// 不能再用 raw.Buttons&1：实测 Buttons 字段里放的是时间戳（11151609），
+	// 取最低位等于每帧抛硬币，wtDown 会跟着乱跳。
+	down := raw.Words[7]&1 != 0
 	// 原始包采样：驱动到底发的是什么字段，只有看原始值才能定。
-	// 前 14 包把整个包的前 10 个 32 位字全部打出来，哪个字随压力变一眼可见。
-	if traceOn && (w.wtRawLogs < 500 || (raw.Words[7]&1 != 0 && w.wtRawLogs < 900)) {
+	if traceOn && (w.wtRawLogs < 500 || (down && w.wtRawLogs < 900)) {
 		tracef("WTBUF #%d %v", w.wtRawLogs, raw.Words[:16])
 		w.wtRawLogs++
 	}
-	if p <= 0 && !down {
-		w.wtPressure = 0
-		w.wtAt = time.Time{}
-		w.wtDown = false
+	// 笔画进行中收到 0 压包，多半是悬停噪声（真抬笔会先来 PointerUp）。
+	// 直接丢掉，保持上一次压力，避免笔画中途忽然细成一条线。
+	if w.strokeOn && p <= 0.004 {
 		return
 	}
 	w.wtPressure = p
 	w.wtAt = time.Now()
 	w.wtDown = down
-	if w.app != nil {
-		w.app.PenSource = "WT"
+	// 只有真的拿到过"按下 + 非零压力"，才认定这块板的 WinTab 压力可用。
+	if down && p > 0 {
+		w.wtSeenDown = true
 	}
 	// 前 20 个 WinTab 包记到 %TEMP%\sketchshot-wintab.log，用来确认驱动是否真的在发包
 	if w.wtLogs < 20 {
@@ -744,38 +758,63 @@ func (w *Window) handleWintab(serial uintptr) {
 	}
 }
 
-// wtPressureFor 决定这次事件用哪个压力：WinTab 新鲜就用它，否则退回事件自带值。
-// 鼠标事件只有在笔尖正按着时才借用 WinTab，避免笔悬停时把鼠标压成极细；
-// 笔事件允许多用一点余量，这样起笔第一下也能拿到真实压力。
-func (w *Window) wtPressureFor(fallback float64, pen bool) float64 {
+// pollWintab 在 WinTab 断流时主动问驱动要一次最新包。
+// 只在"已经超时"时调用：正常作画由 WT 消息驱动，不去抢队列里的包。
+func (w *Window) pollWintab() bool {
 	if w.wtCtx == 0 {
-		return fallback
+		return false
 	}
-	if !w.wtFresh() {
-		// WinTab 模式下没有新包：笔事件必须保持细，绝不能退回 Ink 的 1.0，
-		// 否则每一笔的起手、收笔都会被画成一个满压粗胶囊（实测就是这个问题）。
-		if pen {
-			return 0.05
-		}
-		return fallback
+	raw := wtLatestPacket(w.wtCtx)
+	if !raw.Valid {
+		return false
 	}
+	w.applyWintab(raw)
+	return true
+}
+
+// penPressure 是整条压感链路唯一的取压入口：所有工具、所有事件都从这里拿 0..1。
+//
+// 规则，从硬到软：
+//  1. WinTab 可用（送过带压的按下包）→ 只认 WinTab，绝不和 Ink 混用；
+//  2. WinTab 断流 → 先主动读一次队列，仍没有就保持上一次压力；
+//  3. WinTab 从没送过按下包（驱动不支持 / 没设备）→ 用 Ink 的压力；
+//  4. 都没有 → 笔 0.05 起笔，鼠标满压。
+func (w *Window) penPressure(pen bool, ink float64, inkOK bool) (float64, string) {
 	if !pen {
-		if !w.wtDown {
-			return fallback
+		// 笔按下时驱动会成对地发鼠标消息，这时沿用笔压，避免把笔迹压成满宽。
+		// 必须要求"这一帧的压力也非零"：笔只是悬停在板子上时 wtDown 可能仍为 1，
+		// 只看 wtDown 会让鼠标笔画莫名变细。
+		if w.wtCtx != 0 && w.wtFresh() && w.wtDown && w.wtPressure > 0 && w.penHas {
+			return w.penLast, "WT"
 		}
-	} else if !w.wtDown {
-		// 笔已经按下去，但 WinTab 的按下包还没到（Ink 的 DOWN 总早一两帧）。
-		// 这时若退回 Ink 的 1.0，每一笔的起手都会是一个粗胶囊；先给细起笔，
-		// 等下一帧 WT 包带来真实压力再自然变粗。
-		if w.wtPressure <= 0.02 {
-			return 0.05
+		return 1, "鼠标"
+	}
+	if w.wtCtx != 0 {
+		if !w.wtFresh() {
+			w.pollWintab()
+		}
+		if w.wtFresh() && (w.wtDown || w.strokeOn) && w.wtPressure > 0 {
+			w.penLast, w.penHas = w.wtPressure, true
+			return w.wtPressure, "WT"
+		}
+		if w.wtSeenDown {
+			if w.penHas && w.penLast > 0 {
+				return w.penLast, "WT·保持"
+			}
+			return w.wtPressure, "WT·待包"
 		}
 	}
-	p := w.wtPressure
-	if p < 0.02 {
-		p = 0.02
+	if inkOK && ink > 0 {
+		w.penLast, w.penHas = ink, true
+		return ink, "Ink"
 	}
-	return p
+	if w.penHas && w.penLast > 0 {
+		return w.penLast, "保持"
+	}
+	if w.wtCtx != 0 {
+		return 0.05, "WT·无包"
+	}
+	return 1, "无压"
 }
 
 func (w *Window) handlePointer(message, wParam uintptr) bool {
@@ -795,26 +834,22 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 
 	x := float64(pi.PtPixelLocation.X - int32(w.vx))
 	y := float64(pi.PtPixelLocation.Y - int32(w.vy))
-	pressure := 1.0
+	ink := 1.0
 	if hasPressure {
-		pressure = float64(pen.Pressure) / 1024.0
-		if pressure > 1 {
-			pressure = 1
+		ink = float64(pen.Pressure) / 1024.0
+		if ink > 1 {
+			ink = 1
 		}
 	}
 	isPen := penOK != 0
-	// WinTab 若能给压力就用它；Windows Ink 开着但设备只报恒定值时也靠它纠偏
-	pressure = w.wtPressureFor(pressure, isPen)
-	switch {
-	case w.wtFresh() && (isPen || w.wtDown):
-		w.app.PenSource = "WT"
-	case isPen && hasPressure:
-		w.app.PenSource = "Ink"
-	case w.wtCtx != 0:
-		w.app.PenSource = "WT·无包"
-	default:
-		w.app.PenSource = "无压"
+	// 落笔这一帧就要把"正在笔画"标上：驱动常常晚一帧才给按下包，
+	// 不提前标，首帧只能拿到兜底压力，起笔就有一个细头。
+	if message == wmPointerDown {
+		w.strokeOn = true
 	}
+	// 取压只有这一处：WinTab 优先、断流保持、没 WT 才用 Ink。
+	pressure, src := w.penPressure(isPen, ink, hasPressure)
+	w.app.PenSource = src
 	w.lastPointerAt = time.Now()
 	// 所有指针事件都记，pointerType 能区分笔(1)/触摸(2)/鼠标(3)
 	w.notePenSample(pen, pen.PenMask, pressure)
@@ -836,6 +871,7 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 			w.app.PointerUp(core.Pt{X: x, Y: y}, pressure, isPen)
 			w.pointerDown = false
 			w.dragging = false
+			w.strokeOn = false
 			pReleaseCapture.Call()
 		}
 		w.refresh()
@@ -855,15 +891,11 @@ func (w *Window) handleMouse(message, lParam uintptr) {
 	pGetCursorPos.Call(uintptr(unsafe.Pointer(&cp)))
 	x := float64(cp.X - int32(w.vx))
 	y := float64(cp.Y - int32(w.vy))
-	pressure := w.wtPressureFor(1.0, false)
-	switch {
-	case w.wtFresh() && w.wtDown:
-		w.app.PenSource = "WT"
-	case w.wtCtx != 0:
-		w.app.PenSource = "WT·无包"
-	default:
-		w.app.PenSource = "鼠标"
+	if message == wmLButtonDown {
+		w.strokeOn = true
 	}
+	pressure, src := w.penPressure(false, 1, false)
+	w.app.PenSource = src
 	switch message {
 	case wmLButtonDown:
 		pSetCapture.Call(w.hwnd)
@@ -876,6 +908,7 @@ func (w *Window) handleMouse(message, lParam uintptr) {
 	case wmLButtonUp:
 		w.app.PointerUp(core.Pt{X: x, Y: y}, pressure, false)
 		w.dragging = false
+		w.strokeOn = false
 		pReleaseCapture.Call()
 		w.refresh()
 	case wmRButtonDown:

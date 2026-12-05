@@ -85,9 +85,13 @@ type App struct {
 	// PenSource 是当前压感链路，显示在 HUD 和笔尖旁，方便确认走的 WinTab 还是 Windows Ink。
 	PenSource string
 
-	stroke      *core.Stroke
-	mask        *core.Mask
-	curItem     *core.Item
+	stroke  *core.Stroke
+	mask    *core.Mask
+	curItem *core.Item
+	// 网点也走同一套压感稳定器：压力→笔径只有一条链路。
+	toneStab    *core.Stabilizer
+	toneLast    core.Pt
+	toneLastW   float64
 	widthDrag   bool
 	opacityDrag bool
 	popupDrag   int // 0 无；ui.PopupWidth/Opacity/Params 表示正在操作哪个弹出面板
@@ -428,7 +432,7 @@ func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
 		return
 	}
 	if a.curItem != nil && a.curItem.Tool == core.ToolTone {
-		a.updateTone(p)
+		a.updateTone(p, pressure)
 		return
 	}
 	if a.ShowToolbar {
@@ -522,7 +526,18 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 		return
 	}
 	if a.curItem != nil {
-		if a.curItem.Tool == core.ToolLiquify || a.curItem.Tool == core.ToolTone {
+		if a.curItem.Tool == core.ToolTone {
+			// 收笔：把稳定器里最后一段补上再落 Item。
+			// 单击也要提交，否则那一颗网点留在图层上、却撤销不掉。
+			a.updateTone(p, pressure)
+			a.toneStab = nil
+			a.Items = append(a.Items, *a.curItem)
+			a.Redo = nil
+			a.curItem = nil
+			a.dragBox = core.Rect{}
+			return
+		}
+		if a.curItem.Tool == core.ToolLiquify {
 			if len(a.curItem.Points) >= 2 {
 				a.Items = append(a.Items, *a.curItem)
 				a.Redo = nil
@@ -725,24 +740,35 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		a.liquifySnap = a.Layer.Clone()
 		a.liquifyField = core.NewLiquifyField(a.Layer.W, a.Layer.H)
 	case core.ToolTone:
+		// 网点走和画笔同一条链路：稳定器出压力 → 同一个 SizeForPressure 换笔径。
+		// 旧实现直接拿 a.Width（画笔直径）落段，工具条的「直径」只作用于第一个点，
+		// 拖动起来的每一段都是画笔宽度——这就是"网点尺寸无效"的根。
+		a.toneStab = core.NewStabilizer(a.pressureSettings())
+		a.toneLastW = a.toneWidth(pressure)
+		a.toneLast = loc
+		if nodes := a.toneStab.Begin(core.RawSample{P: loc, Pressure: pressure, Time: nowMillis()}); len(nodes) > 0 {
+			a.toneLast = nodes[0].P
+			a.toneLastW = a.toneWidth(nodes[0].Pressure)
+		}
+		box := core.ToneApplySegment(a.Layer, a.toneLast, a.toneLast, a.toneLastW/2, a.toneLastW/2, a.toneProfile(), a.Color)
 		a.curItem = &core.Item{
 			Tool:        core.ToolTone,
-			Start:       loc,
-			End:         loc,
+			Start:       a.toneLast,
+			End:         a.toneLast,
 			Color:       a.Color,
-			Width:       a.ToneDiameter,
+			Width:       a.toneLastW,
 			Opacity:     a.Opacity,
-			Points:      []core.Pt{loc},
-			Widths:      []float64{a.ToneDiameter},
+			Points:      []core.Pt{a.toneLast},
+			Widths:      []float64{a.toneLastW},
 			ToneScale:   a.ToneScale,
 			ToneDensity: a.ToneDensity,
 			ToneAngle:   a.ToneAngle,
 			TonePattern: a.TonePattern,
 			ToneSet:     true,
-			Box:         core.ToneApplySegment(a.Layer, loc, loc, a.ToneDiameter/2, a.ToneDiameter/2, a.toneProfile(), a.Color),
+			Box:         box,
 		}
-		a.Invalidate(a.curItem.Box.Add(a.Sel.X, a.Sel.Y, 0, 0))
-		a.dragBox = a.curItem.Box
+		a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		a.dragBox = box
 	case core.ToolHighlight, core.ToolMosaic, core.ToolRect, core.ToolEllipse, core.ToolArrow:
 		a.curItem = &core.Item{
 			Tool:  a.Tool,
@@ -858,26 +884,51 @@ func (a *App) toneProfile() core.ToneProfile {
 	return p
 }
 
-// updateTone 处理网点拖动：只对新增段应用网屏，保持与重放同序。
-func (a *App) updateTone(p core.Pt) {
-	if a.curItem == nil || a.Layer == nil || len(a.curItem.Points) == 0 {
+// toneWidth 把稳定器输出的压力换成网点笔径：与画笔共用同一个 SizeForPressure，
+// 压力关掉时就是固定的网点直径。
+func (a *App) toneWidth(pressure float64) float64 {
+	base := a.ToneDiameter
+	if base < 1 {
+		base = 1
+	}
+	if !a.Pressure {
+		return base
+	}
+	w := core.Preset(core.BrushTone).SizeForPressure(pressure, base)
+	if w < 1 {
+		w = 1
+	}
+	return w
+}
+
+// updateTone 处理网点拖动：稳定器出节点，逐段按各自的笔径落网屏，
+// 与重放（RenderItem → ToneApply(Widths)）完全同序、同参数。
+func (a *App) updateTone(p core.Pt, pressure float64) {
+	if a.curItem == nil || a.Layer == nil || a.toneStab == nil || len(a.curItem.Points) == 0 {
 		return
 	}
 	loc := a.toLocal(p)
-	prev := a.curItem.Points[len(a.curItem.Points)-1]
-	dx := loc.X - prev.X
-	dy := loc.Y - prev.Y
-	if dx*dx+dy*dy < 0.25 {
-		return
-	}
-	a.curItem.Points = append(a.curItem.Points, loc)
-	a.curItem.Widths = append(a.curItem.Widths, a.Width)
-	a.curItem.End = loc
-	box := core.ToneApplySegment(a.Layer, prev, loc, a.Width/2, a.Width/2, a.toneProfile(), a.Color)
-	if !box.Empty() {
-		a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
-		a.dragBox = unionBox(a.dragBox, box)
+	prof := a.toneProfile()
+	for _, n := range a.toneStab.Push(core.RawSample{P: loc, Pressure: pressure, Time: nowMillis()}) {
+		if n.Pressure <= 0 {
+			continue
+		}
+		w := a.toneWidth(n.Pressure)
+		if n.P.Dist(a.toneLast) < 0.4 && absF(w-a.toneLastW) < 0.01 {
+			continue
+		}
+		box := core.ToneApplySegment(a.Layer, a.toneLast, n.P, a.toneLastW/2, w/2, prof, a.Color)
+		if !box.Empty() {
+			a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
+			a.dragBox = unionBox(a.dragBox, box)
+		}
+		a.curItem.Points = append(a.curItem.Points, n.P)
+		a.curItem.Widths = append(a.curItem.Widths, w)
+		a.curItem.End = n.P
+		a.curItem.Width = w
 		a.curItem.Box = a.dragBox
+		a.toneLast = n.P
+		a.toneLastW = w
 	}
 }
 
@@ -1359,7 +1410,12 @@ func (a *App) KeyTool(b byte) bool {
 }
 
 func (a *App) KeyWidth(delta float64) {
-	a.Width = clampF(a.Width+delta, 1, 60)
+	// [ ] 跟着当前工具有效尺寸走：网点自己有一份直径，不能只改画笔宽度
+	if a.Tool == core.ToolTone {
+		a.ToneDiameter = clampF(a.ToneDiameter+delta, 1, 64)
+	} else {
+		a.Width = clampF(a.Width+delta, 1, 60)
+	}
 	a.saveWidth()
 	a.UpdateToolbar()
 }
@@ -2044,7 +2100,7 @@ func (a *App) drawMoveGuide(r core.Rect) {
 }
 
 func (a *App) drawCursor(r core.Rect) {
-	if !a.PenActive || a.Mode != ModeEdit || !a.Tool.IsBrush() {
+	if !a.PenActive || a.Mode != ModeEdit || (!a.Tool.IsBrush() && a.Tool != core.ToolTone) {
 		a.cursorBox = core.Rect{}
 		return
 	}
@@ -2053,7 +2109,19 @@ func (a *App) drawCursor(r core.Rect) {
 		return
 	}
 	rad := a.Width / 2
-	if a.Pressure {
+	switch {
+	case a.Tool == core.ToolTone:
+		// 网点预览必须和落笔同源：笔画中用实际笔径，空闲时用网点直径 × 当前压力
+		rad = a.ToneDiameter / 2
+		if a.curItem != nil && a.curItem.Tool == core.ToolTone && a.toneLastW > 0 {
+			rad = a.toneLastW / 2
+		} else if a.Pressure {
+			rad = core.Preset(core.BrushTone).SizeForPressure(a.LastPressure, a.ToneDiameter) / 2
+		}
+	case a.stroke != nil && a.stroke.LastDiameter() > 0:
+		// 笔画中用真正盖章的直径，预览和落墨绝不会有第二套算法
+		rad = a.stroke.LastDiameter() / 2
+	case a.Pressure:
 		rad = core.Preset(a.Tool.BrushKind()).SizeForPressure(a.LastPressure, a.Width) / 2
 	}
 	rad = maxF(rad, 3)
