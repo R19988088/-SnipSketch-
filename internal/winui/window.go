@@ -829,6 +829,17 @@ func (w *Window) penPressure(pen bool, ink float64, inkOK bool) (float64, string
 	return 1, "无压"
 }
 
+// resetPenPressureForNewStroke 在每一笔数位板按下时清掉上一笔的取压缓存。
+// 第一针固定 0.01，但第一帧 WinTab/Ink 都可能还没到；如果沿用上一笔的
+// penLast/wtPressure，就会把上一笔的压力错误记进新笔画。
+func (w *Window) resetPenPressureForNewStroke() {
+	w.penHas = false
+	w.penLast = 0
+	w.wtDown = false
+	w.wtPressure = 0
+	w.wtAt = time.Time{}
+}
+
 // resetPenPressureForMouse 在鼠标/触摸真正按下时丢掉上一支笔的取压状态。
 // 否则鼠标和数位板来回切换时，wtSeenDown / penLast 会把旧笔压带进下一笔。
 // 不清 wtCtx：WinTab 上下文仍然复用，下一支笔真按下时再重新取包。
@@ -917,15 +928,20 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 		}
 	}
 	if message == wmPointerDown {
-		w.penStrokeActive = isPen
+		if isPen {
+			w.resetPenPressureForNewStroke()
+			w.penStrokeActive = true
+		} else {
+			w.penStrokeActive = false
+			if !w.strokeOn {
+				// 鼠标/触摸按下是明确的输入源切换，丢掉上一支笔的旧压力。
+				w.resetPenPressureForMouse()
+			}
+		}
 	} else if w.penStrokeActive {
 		// 一笔已经确认是笔，后续 update/up 即使 WinTab 这一帧没包、PointerType
 		// 仍报鼠标，也必须继续按笔处理，否则抬笔会被压成满压。
 		isPen = true
-	}
-	if !isPen && message == wmPointerDown && !w.strokeOn {
-		// 鼠标/触摸按下是明确的输入源切换，丢掉上一支笔的旧压力。
-		w.resetPenPressureForMouse()
 	}
 	// 落笔这一帧就要把"正在笔画"标上：驱动常常晚一帧才给按下包，
 	// 不提前标，首帧只能拿到兜底压力，起笔就有一个细头。
@@ -935,6 +951,12 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	// 取压只有这一处：WinTab 优先、断流保持、没 WT 才用 Ink。
 	pressure, src := w.penPressure(isPen, ink, hasPressure)
 	pressure = firstDabPressure(isPen, message, pressure)
+	if isPen && message == wmPointerDown {
+		// firstDabPressure 的值也要成为这一笔的初始保持值，后续帧断流时
+		// 才不会回落到上一笔的 penLast。
+		w.penLast = pressure
+		w.penHas = true
+	}
 	w.app.PenSource = src
 	// 只有"接触/按下/抬笔"的指针事件才参与鼠标消息去重。
 	// 笔悬停、鼠标悬停都会持续发 WM_POINTERUPDATE；如果连悬停也刷新 lastPointerAt，
@@ -999,7 +1021,9 @@ func (w *Window) handleMouse(message, lParam uintptr) { // 笔事件与鼠标事
 		// 但笔自己的 pointer down 还在进行时，成对的鼠标消息不能反过来清掉笔压。
 		if !w.pointerDown && !w.strokeOn {
 			penInput = w.wintabPenContact()
-			if !penInput {
+			if penInput {
+				w.resetPenPressureForNewStroke()
+			} else {
 				w.resetPenPressureForMouse()
 			}
 		}
@@ -1011,6 +1035,10 @@ func (w *Window) handleMouse(message, lParam uintptr) { // 笔事件与鼠标事
 	pressure, src := w.penPressure(penInput, 1, false)
 	if message == wmLButtonDown {
 		pressure = firstDabPressure(penInput, wmPointerDown, pressure)
+		if penInput {
+			w.penLast = pressure
+			w.penHas = true
+		}
 	}
 	w.app.PenSource = src
 	switch message {

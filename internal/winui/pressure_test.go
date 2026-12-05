@@ -88,6 +88,27 @@ func TestMouseContactResetsPenPressure(t *testing.T) {
 	}
 }
 
+// 每一笔按下都要清掉上一笔的取压缓存，否则第二笔第一帧断流时会沿用旧压力。
+func TestNewStrokeResetsPreviousPressure(t *testing.T) {
+	w := Window{
+		wtCtx:      1,
+		wtAt:       time.Now(),
+		wtDown:     true,
+		wtPressure: 0.8,
+		wtSeenDown: true,
+		penHas:     true,
+		penLast:    0.8,
+	}
+	w.resetPenPressureForNewStroke()
+	if w.wtDown || w.wtPressure != 0 || w.penHas || w.penLast != 0 {
+		t.Fatalf("新笔画仍留下上一笔压力: down=%v pressure=%v has=%v last=%v",
+			w.wtDown, w.wtPressure, w.penHas, w.penLast)
+	}
+	if !w.wtAt.IsZero() {
+		t.Fatal("新笔画应让旧的 WT 采样时间失效")
+	}
+}
+
 // WinTab 这一帧没有有效按下包时，当前 Pointer 事件的 Ink 压力必须优先，
 // 不能被上一支笔的 wtSeenDown/保持压力顶掉。
 func TestPenPrefersCurrentInkOverStaleWT(t *testing.T) {
