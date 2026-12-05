@@ -54,3 +54,42 @@ func TestPointerIsPenUsesPointerType(t *testing.T) {
 		t.Fatal("PointerType 未知时应回退到 penInfo")
 	}
 }
+
+// 鼠标按下要切断上一支笔的取压状态，否则再换回数位板会把旧笔压带进新笔画。
+func TestMouseContactResetsPenPressure(t *testing.T) {
+	w := Window{
+		wtCtx:      1,
+		wtAt:       time.Now(),
+		wtDown:     true,
+		wtPressure: 0.2,
+		wtSeenDown: true,
+		penHas:     true,
+		penLast:    0.2,
+	}
+	w.resetPenPressureForMouse()
+	if w.wtDown || w.wtPressure != 0 || w.wtSeenDown || w.penHas || w.penLast != 0 {
+		t.Fatalf("鼠标按下后仍残留笔压状态: down=%v pressure=%v seen=%v has=%v last=%v",
+			w.wtDown, w.wtPressure, w.wtSeenDown, w.penHas, w.penLast)
+	}
+	if !w.wtAt.IsZero() {
+		t.Fatal("鼠标按下后应让 WT 采样时间失效，逼下一支笔重新取包")
+	}
+}
+
+// WinTab 这一帧没有有效按下包时，当前 Pointer 事件的 Ink 压力必须优先，
+// 不能被上一支笔的 wtSeenDown/保持压力顶掉。
+func TestPenPrefersCurrentInkOverStaleWT(t *testing.T) {
+	w := Window{
+		wtCtx:      1,
+		wtAt:       time.Now(),
+		wtDown:     false,
+		wtPressure: 0,
+		wtSeenDown: true,
+		penHas:     true,
+		penLast:    0.2,
+	}
+	p, src := w.penPressure(true, 0.63, true)
+	if p != 0.63 || src != "Ink" {
+		t.Fatalf("切回数位板时应使用当前 Ink 压力 0.63，得到 %v（来源 %s）", p, src)
+	}
+}

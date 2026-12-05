@@ -802,16 +802,19 @@ func (w *Window) penPressure(pen bool, ink float64, inkOK bool) (float64, string
 			w.penLast, w.penHas = w.wtPressure, true
 			return w.wtPressure, "WT"
 		}
-		if w.wtSeenDown {
-			if w.penHas && w.penLast > 0 {
-				return w.penLast, "WT·保持"
-			}
-			return w.wtPressure, "WT·待包"
-		}
 	}
+	// WinTab 这一帧没有有效按下包时，优先用当前 Pointer 事件自带的 Ink 压力。
+	// 鼠标刚用完、或笔的第一帧 WT 包还没到时，旧实现会先走 wtSeenDown 的"保持"，
+	// 把上一笔的压力沿用过来，表现就像切换数位板后没压感。
 	if inkOK && ink > 0 {
 		w.penLast, w.penHas = ink, true
 		return ink, "Ink"
+	}
+	if w.wtCtx != 0 && w.wtSeenDown {
+		if w.penHas && w.penLast > 0 {
+			return w.penLast, "WT·保持"
+		}
+		return w.wtPressure, "WT·待包"
 	}
 	if w.penHas && w.penLast > 0 {
 		return w.penLast, "保持"
@@ -820,6 +823,18 @@ func (w *Window) penPressure(pen bool, ink float64, inkOK bool) (float64, string
 		return 0.05, "WT·无包"
 	}
 	return 1, "无压"
+}
+
+// resetPenPressureForMouse 在鼠标/触摸真正按下时丢掉上一支笔的取压状态。
+// 否则鼠标和数位板来回切换时，wtSeenDown / penLast 会把旧笔压带进下一笔。
+// 不清 wtCtx：WinTab 上下文仍然复用，下一支笔真按下时再重新取包。
+func (w *Window) resetPenPressureForMouse() {
+	w.wtDown = false
+	w.wtPressure = 0
+	w.wtAt = time.Time{}
+	w.wtSeenDown = false
+	w.penHas = false
+	w.penLast = 0
 }
 
 // firstDabPressure 给每一笔的第一针定压：数位板固定 0.01，鼠标/触摸固定 100%。
@@ -873,6 +888,10 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 		}
 	}
 	isPen := pointerIsPen(pi.PointerType, penOK != 0)
+	if !isPen && message == wmPointerDown && !w.strokeOn {
+		// 鼠标/触摸按下是明确的输入源切换，丢掉上一支笔的旧压力。
+		w.resetPenPressureForMouse()
+	}
 	// 落笔这一帧就要把"正在笔画"标上：驱动常常晚一帧才给按下包，
 	// 不提前标，首帧只能拿到兜底压力，起笔就有一个细头。
 	if message == wmPointerDown {
@@ -939,6 +958,11 @@ func (w *Window) handleMouse(message, lParam uintptr) { // 笔事件与鼠标事
 	x := float64(cp.X - int32(w.vx))
 	y := float64(cp.Y - int32(w.vy))
 	if message == wmLButtonDown {
+		// 鼠标兜底路径也要切断上一支笔的旧压力，避免切换设备后沿用旧笔压。
+		// 但笔自己的 pointer down 还在进行时，成对的鼠标消息不能反过来清掉笔压。
+		if !w.pointerDown && !w.strokeOn {
+			w.resetPenPressureForMouse()
+		}
 		w.strokeOn = true
 	}
 	pressure, src := w.penPressure(false, 1, false)
