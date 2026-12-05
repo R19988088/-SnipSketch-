@@ -28,11 +28,11 @@ type PinWindow struct {
 	old  uintptr
 	w, h int
 
-	dragging     bool
-	dragPt       point
-	dragWinX     int
-	dragWinY     int
-	closed       bool
+	dragging bool
+	dragPt   point
+	dragWinX int
+	dragWinY int
+	closed   bool
 }
 
 // CreatePin 在屏幕 (x,y) 处钉一张图，尺寸过大时等比缩到虚拟桌面的 80%。

@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+
+	"sketchshot/internal/core"
 )
 
 // 用指针区分"字段缺失"和"记录值为 0"，否则 0 会被当成有效值覆盖默认（比如网点角度 0° 与默认 45°）。
@@ -24,6 +26,11 @@ type userSettings struct {
 	BucketTol       *float64 `json:"bucketTolerance,omitempty"`
 	MosaicBlock     *float64 `json:"mosaicBlock,omitempty"`
 	TonePattern     *float64 `json:"tonePattern,omitempty"`
+	// 混合画笔：笔径与三个混色参数，和普通画笔完全独立。
+	MixWidth    *float64 `json:"mixWidth,omitempty"`
+	MixBlend    *float64 `json:"mixBlend,omitempty"`
+	MixDilution *float64 `json:"mixDilution,omitempty"`
+	MixPersist  *float64 `json:"mixPersist,omitempty"`
 }
 
 const (
@@ -165,6 +172,42 @@ func defaultTonePattern() int {
 	return 2
 }
 
+// defaultMixWidth 恢复混合画笔笔径，默认 16px。
+func defaultMixWidth() float64 {
+	if v := loadSettings().MixWidth; v != nil && *v >= 1 && *v <= 500 {
+		return *v
+	}
+	return 16
+}
+
+// reloadMixPrefs 重新读取设置页里的混合画笔默认值。
+// 设置页改完参数后，下一次切到混合画笔就生效，不用重启截图。
+func (a *App) reloadMixPrefs() {
+	a.MixWidth = defaultMixWidth()
+	p := defaultMixParams()
+	a.MixBlend = p.Blend
+	a.MixDilution = p.Dilution
+	a.MixPersist = p.Persistence
+	// 刚和文件同步过，没有本地改动要写回去。
+	a.mixTouched = false
+}
+
+// defaultMixParams 恢复混合画笔的三个混色参数。
+func defaultMixParams() core.MixParams {
+	p := core.DefaultMixParams()
+	s := loadSettings()
+	if v := s.MixBlend; v != nil && *v >= 0 && *v <= 1 {
+		p.Blend = *v
+	}
+	if v := s.MixDilution; v != nil && *v >= 0 && *v <= 1 {
+		p.Dilution = *v
+	}
+	if v := s.MixPersist; v != nil && *v >= 0 && *v <= 1 {
+		p.Persistence = *v
+	}
+	return p
+}
+
 func (a *App) saveSettings() {
 	hard, strength := a.LiqHardness, a.LiqStrength
 	density, angle := a.ToneDensity, a.ToneAngle
@@ -173,6 +216,13 @@ func (a *App) saveSettings() {
 	toneDiameter := a.ToneDiameter
 	liquifyDiameter := a.LiquifyDiameter
 	liquifyMode := float64(a.LiquifyMode)
+	var mixWidth, mixBlend, mixDil, mixPersist *float64
+	if a.mixTouched {
+		mixWidth = &a.MixWidth
+		mixBlend = &a.MixBlend
+		mixDil = &a.MixDilution
+		mixPersist = &a.MixPersist
+	}
 	body, err := json.Marshal(userSettings{
 		Width:           a.Width,
 		Opacity:         a.Opacity,
@@ -187,9 +237,39 @@ func (a *App) saveSettings() {
 		BucketTol:       &bucket,
 		MosaicBlock:     &mosaic,
 		TonePattern:     &pattern,
+		MixWidth:        mixWidth,
+		MixBlend:        mixBlend,
+		MixDilution:     mixDil,
+		MixPersist:      mixPersist,
 	})
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(settingsFile(), body, 0o644)
+	writeSettingsJSON(body)
+}
+
+// writeSettingsJSON 把本包这份设置合并进 settings.json：
+// 设置页（winui）也会写同一个文件（保存目录 + 画笔默认值），
+// 整份覆盖会互相抹掉对方的字段，所以这里只替换自己认识的键。
+func writeSettingsJSON(body []byte) {
+	path := settingsFile()
+	var mine map[string]json.RawMessage
+	if err := json.Unmarshal(body, &mine); err != nil {
+		return
+	}
+	cur := map[string]json.RawMessage{}
+	if old, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(old, &cur)
+	}
+	if cur == nil {
+		cur = map[string]json.RawMessage{}
+	}
+	for k, v := range mine {
+		cur[k] = v
+	}
+	out, err := json.MarshalIndent(cur, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, out, 0o644)
 }

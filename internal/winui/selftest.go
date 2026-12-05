@@ -172,7 +172,8 @@ func composePopup(a *app.App, dst *core.Image) {
 	}
 }
 
-func makePressureStroke(layer *core.Image, x0, cy, length, base float64) core.Item {	mask := core.NewMask(layer.W, layer.H)
+func makePressureStroke(layer *core.Image, x0, cy, length, base float64) core.Item {
+	mask := core.NewMask(layer.W, layer.H)
 	s := core.NewStroke(mask, nil, 0, 0, core.BrushInk, core.Palette[6], base, core.DefaultPressureSettings(), 99)
 	item := core.Item{Tool: core.ToolPen, Color: core.Palette[6], Width: base, Brush: core.BrushInk, Seed: 99}
 	n := 160

@@ -17,7 +17,7 @@ const helpText = `速写截图 SketchShot — 带压感的截图标注工具
 用法:
   sketchshot            常驻托盘，单击图标直接截图，右键菜单“截图 / 打开作品目录 / 设置 / 退出”
   sketchshot --screenshot 直接进入截图（不常驻托盘）
-  sketchshot --settings 打开设置页（截图保存目录）
+  sketchshot --settings 打开设置页（保存目录 + 画笔参数）
   sketchshot --smoke    冒烟测试（窗口显示 0.9 秒后自动退出）
   sketchshot --selftest 渲染自检（不弹窗，生成两张 PNG）
   sketchshot --probe    压感诊断（WinTab 上下文 / 设备名 / 启动耗时，写入 docs\probe.txt）
@@ -25,12 +25,12 @@ const helpText = `速写截图 SketchShot — 带压感的截图标注工具
   sketchshot --help     显示帮助
 
 快捷键:
-  V 移动   R 矩形   E 椭圆   A 箭头
-  P 墨水笔 B 铅笔   M 马克笔 S 喷枪
-  T 文字   H 高亮   K 马赛克 N 序号   X 橡皮
+  V 移动   X 橡皮   P 画笔   J 混合画笔   B 铅笔
+  G 填充   L 液化   H 网点   T 文字   K 马赛克   N 序号
   Ctrl+Z 撤销   Ctrl+Shift+Z / Ctrl+Y 重做
   [ ] 调整笔宽
   网点工具：左右拖动工具条里的“密”数值，已画的同图样网点会按原笔迹重放
+  混合画笔：拖过已有颜色会把画布颜色带进笔迹，混色 / 稀释 / 持久见设置页
   Enter 完成并复制   Esc 取消（覆盖层立刻收起，复制/存盘在后台完成）
 
 输出:

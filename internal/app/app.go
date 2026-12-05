@@ -80,8 +80,17 @@ type App struct {
 	// ToneProfiles 是六种网屏各自的参数；拖动密度/比例/角度时只改当前图样这一份。
 	// 已画好的同图样网点会按新参数原地重放，不需要重新画。
 	ToneProfiles [6]core.ToneProfile
-	Pressure     bool
-	PS           core.PressureSettings
+	// MixWidth / MixBlend / MixDilution / MixPersist 是混合画笔（ToolMix）的参数，
+	// 和普通画笔的 Width 完全独立：切到混合画笔时用它自己的笔径。
+	MixWidth    float64
+	MixBlend    float64
+	MixDilution float64
+	MixPersist  float64
+	// mixTouched 表示本进程真的改过混色参数：没改过就不把混色写回设置文件，
+	// 免得设置页刚改完、工具条随手改个笔宽又把它盖回去。
+	mixTouched bool
+	Pressure   bool
+	PS         core.PressureSettings
 	// PenSource 是当前压感链路，显示在 HUD 和笔尖旁，方便确认走的 WinTab 还是 Windows Ink。
 	PenSource string
 
@@ -211,6 +220,7 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 		BucketTolerance: defaultBucketTolerance(),
 		MosaicBlock:     defaultMosaicBlock(),
 		TonePattern:     defaultTonePattern(),
+		MixWidth:        defaultMixWidth(),
 		Pressure:        true,
 		PS:              core.DefaultPressureSettings(),
 		NumberN:         1,
@@ -223,6 +233,10 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 			a.ToneProfiles[i] = core.TonePresets[i]
 		}
 	}
+	mp := defaultMixParams()
+	a.MixBlend = mp.Blend
+	a.MixDilution = mp.Dilution
+	a.MixPersist = mp.Persistence
 	// 旧设置只记录当前图样的一份参数；启动时把它覆盖到对应图样，其余图样保持默认。
 	if idx := a.TonePattern - 1; idx >= 0 && idx < len(a.ToneProfiles) {
 		a.ToneProfiles[idx].Density = a.ToneDensity
@@ -265,6 +279,10 @@ func (a *App) View() ui.ViewState {
 		BucketTolerance: a.BucketTolerance,
 		MosaicBlock:     a.MosaicBlock,
 		TonePattern:     a.TonePattern,
+		MixWidth:        a.MixWidth,
+		MixBlend:        a.MixBlend,
+		MixDilution:     a.MixDilution,
+		MixPersist:      a.MixPersist,
 		Pressure:        a.Pressure,
 		CanUndo:         len(a.Items) > 0,
 		CanRedo:         len(a.Redo) > 0,
@@ -473,7 +491,9 @@ func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
 		if a.stroke.LastSteps > 120 {
 			logPhase("steps=%d dirtyRects=%v", a.stroke.LastSteps, a.dirtyRects)
 		}
-		a.appendStrokePoint(loc, a.stroke.LastDiameter())
+		if a.curItem == nil || a.curItem.Tool != core.ToolMix {
+			a.appendStrokePointP(loc, a.stroke.LastDiameter(), pressure)
+		}
 		return
 	}
 	if a.curItem != nil && a.curItem.Tool.NeedsDrag() {
@@ -526,6 +546,9 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 		// 笔迹是增量写进标注层的，收笔只需补最后一段，不必重放全部历史
 		if dirty := a.stroke.End(core.PtPtr(a.toLocal(p)), pressure, nowMillis()); !dirty.Empty() {
 			a.Invalidate(dirty.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		}
+		if a.curItem != nil && a.curItem.Tool == core.ToolMix {
+			a.fillMixItem(a.stroke)
 		}
 		if a.curItem != nil && len(a.curItem.Points) > 0 {
 			a.Items = append(a.Items, *a.curItem)
@@ -895,6 +918,37 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 				a.Invalidate(core.ItemBounds(it, a.TextR).Add(a.Sel.X, a.Sel.Y, 0, 0))
 			})
 		}
+	case core.ToolMix:
+		// 混合画笔：自己的笔径、自己的混色参数，Item 里记下来供撤销重绘用。
+		item := &core.Item{
+			Tool:        core.ToolMix,
+			Start:       loc,
+			End:         loc,
+			Color:       a.Color,
+			Width:       a.MixWidth,
+			Brush:       core.BrushMixer,
+			Seed:        rand.Uint32(),
+			Opacity:     a.Opacity,
+			MixBlend:    a.MixBlend,
+			MixDilution: a.MixDilution,
+			MixPersist:  a.MixPersist,
+			MixSet:      true,
+		}
+		a.curItem = item
+		if a.mask == nil || a.mask.W != a.Sel.W || a.mask.H != a.Sel.H {
+			a.mask = core.NewMask(a.Sel.W, a.Sel.H)
+		}
+		a.mask.Reset(a.Sel.W, a.Sel.H)
+		a.stroke = core.NewStroke(a.mask, a.Layer, 0, 0, core.BrushMixer, a.Color, a.MixWidth, a.pressureSettings(), item.Seed)
+		a.stroke.Opacity = a.Opacity
+		a.stroke.SetMix(core.MixParams{Blend: a.MixBlend, Dilution: a.MixDilution, Persistence: a.MixPersist})
+		d := enterPhase("stroke.Begin")
+		if beginDirty := a.stroke.Begin(loc, pressure, nowMillis()); !beginDirty.Empty() {
+			a.Invalidate(beginDirty.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		}
+		d()
+		// 节点由 Stroke 自己记（稳定器输出），收笔时一次性填进 Item：
+		// 手绘和撤销重绘必须用同一串节点，混色结果才对得上。
 	case core.ToolPen, core.ToolPencil, core.ToolAirbrush, core.ToolMarker, core.ToolWatercolor, core.ToolFineliner:
 		item := &core.Item{
 			Tool:    a.Tool,
@@ -1030,6 +1084,32 @@ func (a *App) pressureSettings() core.PressureSettings {
 }
 
 func (a *App) appendStrokePoint(loc core.Pt, width float64) {
+	a.appendStrokePointP(loc, width, 1)
+}
+
+// fillMixItem 把 Stroke 记下的采样节点搬进 Item：点 / 直径 / 压力三组一一对应。
+// 不用鼠标原始点：稳定器输出才是真正盖章的位置，重绘必须按同一串节点走。
+func (a *App) fillMixItem(s *core.Stroke) {
+	if a.curItem == nil || s == nil {
+		return
+	}
+	nodes := s.MixPath()
+	if len(nodes) == 0 {
+		return
+	}
+	a.curItem.Points = a.curItem.Points[:0]
+	a.curItem.Widths = a.curItem.Widths[:0]
+	a.curItem.Pressures = a.curItem.Pressures[:0]
+	for _, n := range nodes {
+		a.curItem.Points = append(a.curItem.Points, n.P)
+		a.curItem.Widths = append(a.curItem.Widths, n.R*2)
+		a.curItem.Pressures = append(a.curItem.Pressures, n.Pressure)
+	}
+}
+
+// appendStrokePointP 记录一个节点连同当次压力。混合画笔重放要按压力缩放混色，
+// 所以压力必须和点一起存，且两个数组永远同长。
+func (a *App) appendStrokePointP(loc core.Pt, width, pressure float64) {
 	if a.curItem == nil {
 		return
 	}
@@ -1042,6 +1122,9 @@ func (a *App) appendStrokePoint(loc core.Pt, width float64) {
 	}
 	a.curItem.Points = append(a.curItem.Points, loc)
 	a.curItem.Widths = append(a.curItem.Widths, width)
+	if a.curItem.Tool == core.ToolMix {
+		a.curItem.Pressures = append(a.curItem.Pressures, clampF(pressure, 0, 1))
+	}
 }
 
 // updateLiquify 处理液化拖动：对齐 picSSS，位移场累积、快照采样。
@@ -1411,6 +1494,10 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 		return
 	case ui.HitTool:
 		a.Tool = h.Tool
+		// 切到混合画笔时重读设置页里的混色默认值（设置页改完不用重启）。
+		if a.Tool == core.ToolMix {
+			a.reloadMixPrefs()
+		}
 		a.saveSettings()
 	case ui.HitScrub:
 		// 数值直接左右拖：按下即进入拖动，后续位移在 PointerMove 里按 4px 一步换算。
@@ -1514,6 +1601,18 @@ func (a *App) applyPopupValue() {
 	switch spec.Key {
 	case ui.ParamWidth:
 		a.Width = v
+	case ui.ParamMixWidth:
+		a.MixWidth = math.Round(v)
+		a.mixTouched = true
+	case ui.ParamMixBlend:
+		a.MixBlend = v
+		a.mixTouched = true
+	case ui.ParamMixDilution:
+		a.MixDilution = v
+		a.mixTouched = true
+	case ui.ParamMixPersist:
+		a.MixPersist = v
+		a.mixTouched = true
 	case ui.ParamMosaicBlock:
 		a.MosaicBlock = v
 	case ui.ParamOpacity:
@@ -1541,6 +1640,14 @@ func scrubStartValue(key ui.ParamKey, st ui.ViewState) float64 {
 	switch key {
 	case ui.ParamWidth:
 		return st.Width
+	case ui.ParamMixWidth:
+		return st.MixWidth
+	case ui.ParamMixBlend:
+		return st.MixBlend * 100
+	case ui.ParamMixDilution:
+		return st.MixDilution * 100
+	case ui.ParamMixPersist:
+		return st.MixPersist * 100
 	case ui.ParamToneDiameter:
 		return st.ToneDiameter
 	case ui.ParamToneScale:
@@ -1558,13 +1665,15 @@ func scrubStartValue(key ui.ParamKey, st ui.ViewState) float64 {
 // scrubStep 是拖动一格的增量，对齐 picSSS 的 _ScrubbableNumber.step。
 func scrubStep(key ui.ParamKey) float64 {
 	switch key {
-	case ui.ParamWidth, ui.ParamToneDiameter:
+	case ui.ParamWidth, ui.ParamToneDiameter, ui.ParamMixWidth:
 		return 1
 	case ui.ParamToneScale:
 		return 0.05
 	case ui.ParamToneDensity:
 		return 1
 	case ui.ParamBucketTolerance, ui.ParamLiquifyDiameter:
+		return 1
+	case ui.ParamMixBlend, ui.ParamMixDilution, ui.ParamMixPersist:
 		return 1
 	}
 	return 1
@@ -1573,7 +1682,7 @@ func scrubStep(key ui.ParamKey) float64 {
 // scrubClamp 按参数范围钳制拖动值。
 func scrubClamp(key ui.ParamKey, v float64) float64 {
 	switch key {
-	case ui.ParamWidth, ui.ParamToneDiameter:
+	case ui.ParamWidth, ui.ParamToneDiameter, ui.ParamMixWidth:
 		return math.Round(clampF(v, 1, 500))
 	case ui.ParamToneScale:
 		return clampF(v, 0.1, 8)
@@ -1583,6 +1692,8 @@ func scrubClamp(key ui.ParamKey, v float64) float64 {
 		return clampF(v, 0, 10)
 	case ui.ParamLiquifyDiameter:
 		return math.Round(clampF(v, 1, 500))
+	case ui.ParamMixBlend, ui.ParamMixDilution, ui.ParamMixPersist:
+		return clampF(v, 0, 100)
 	}
 	return v
 }
@@ -1592,6 +1703,18 @@ func (a *App) applyScrub(key ui.ParamKey, v float64) {
 	switch key {
 	case ui.ParamWidth:
 		a.Width = math.Round(clampF(v, 1, 500))
+	case ui.ParamMixWidth:
+		a.MixWidth = math.Round(clampF(v, 1, 500))
+		a.mixTouched = true
+	case ui.ParamMixBlend:
+		a.MixBlend = clampF(v/100, 0, 1)
+		a.mixTouched = true
+	case ui.ParamMixDilution:
+		a.MixDilution = clampF(v/100, 0, 1)
+		a.mixTouched = true
+	case ui.ParamMixPersist:
+		a.MixPersist = clampF(v/100, 0, 1)
+		a.mixTouched = true
 	case ui.ParamToneDiameter:
 		a.ToneDiameter = math.Round(clampF(v, 1, 500))
 	case ui.ParamToneScale:
@@ -1666,10 +1789,15 @@ func (a *App) KeyTool(b byte) bool {
 }
 
 func (a *App) KeyWidth(delta float64) {
-	// [ ] 跟着当前工具有效尺寸走：网点自己有一份直径，不能只改画笔宽度
-	if a.Tool == core.ToolTone {
+	// [ ] 跟着当前工具有效尺寸走：网点/液化/混合画笔各有一份直径，不能只改画笔宽度
+	switch a.Tool {
+	case core.ToolTone:
 		a.ToneDiameter = math.Round(clampF(a.ToneDiameter+delta, 1, 500))
-	} else {
+	case core.ToolLiquify:
+		a.LiquifyDiameter = math.Round(clampF(a.LiquifyDiameter+delta, 1, 500))
+	case core.ToolMix:
+		a.MixWidth = math.Round(clampF(a.MixWidth+delta, 1, 500))
+	default:
 		a.Width = math.Round(clampF(a.Width+delta, 1, 500))
 	}
 	a.saveWidth()
@@ -2443,6 +2571,14 @@ func (a *App) drawCursor(r core.Rect) {
 	}
 	rad := a.Width / 2
 	switch {
+	case a.Tool == core.ToolMix:
+		// 混合画笔有独立笔径，预览必须按它算，否则光标圈和实际落笔对不上
+		rad = a.MixWidth / 2
+		if a.curItem != nil && a.curItem.Tool == core.ToolMix && a.stroke != nil && a.stroke.LastDiameter() > 0 {
+			rad = a.stroke.LastDiameter() / 2
+		} else if a.Pressure {
+			rad = core.Preset(core.BrushMixer).SizeForPressure(a.LastPressure, a.MixWidth) / 2
+		}
 	case a.Tool == core.ToolTone:
 		// 网点预览必须和落笔同源：笔画中用实际笔径，空闲时用网点直径 × 当前压力
 		rad = a.ToneDiameter / 2

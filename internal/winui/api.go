@@ -97,6 +97,8 @@ var (
 	pGetTextExtentPoint32W = gdi32.NewProc("GetTextExtentPoint32W")
 	pSetBkColor            = gdi32.NewProc("SetBkColor")
 	pCreateSolidBrush      = gdi32.NewProc("CreateSolidBrush")
+	pCreatePen             = gdi32.NewProc("CreatePen")
+	pEllipse               = gdi32.NewProc("Ellipse")
 	pFillRect              = user32.NewProc("FillRect")
 	pGetStockObject        = gdi32.NewProc("GetStockObject")
 

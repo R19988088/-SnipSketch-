@@ -62,6 +62,12 @@ type Stroke struct {
 	Opacity float64
 	// LastSteps 记录最近一次采样实际盖了几个章，测试和诊断用。
 	LastSteps int
+	// Mix 非空时走混合画笔分支：每颗章先取笔下方画布平均色，再按混色参数落笔。
+	Mix     *Mixer
+	pending []mixDab
+	// mixPath 记录混合画笔真正落过的采样节点（稳定器输出，不是原始鼠标点）。
+	// 手绘和重绘必须用同一串节点，否则撤销一次混色结果就会变。
+	mixPath []MixNode
 }
 
 func NewStroke(mask *Mask, dst *Image, offsetX, offsetY int, kind BrushKind, c Color, width float64, ps PressureSettings, seed uint32) *Stroke {
@@ -132,6 +138,10 @@ func (s *Stroke) End(p *Pt, pressure float64, t int64) Rect {
 		r := s.stampNode(n.P, n.Pressure, 1.0)
 		dirty = unionRect(dirty, r)
 	}
+	// 混合画笔攒着的最后一小批章要在收笔时落完，否则笔尾会缺一节颜色。
+	if s.Mix != nil {
+		s.mixFlush(true)
+	}
 	s.started = false
 	return dirty
 }
@@ -186,6 +196,13 @@ func (s *Stroke) stampNodeRects(p Pt, pressure float64, taper float64) []Rect {
 		r *= k
 	}
 	flow := s.Preset.FlowForPressure(pressure) * s.Opacity
+
+	// 混合画笔不走遮罩：章要一颗一颗按"落章时的画布"调色落笔，
+	// 所以整段交给 mixNode，它用同一套步长规则生成章。
+	if s.mixMode() {
+		s.mixPath = append(s.mixPath, MixNode{P: p, R: r, Pressure: pressure})
+		return s.mixNode(p, r, flow, pressure)
+	}
 
 	var out []Rect
 	var group Rect

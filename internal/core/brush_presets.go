@@ -15,6 +15,7 @@ const (
 	BrushWatercolor                  // 水彩：湿边，边缘颗粒
 	BrushFineliner                   // 针管笔：恒定宽度，硬边
 	BrushTone                        // 网点：点阵半调，按 45° 网屏排点
+	BrushMixer                       // 混合画笔：每印章读取笔下方画布平均色，按混色参数搅进颜料
 	BrushCount
 )
 
@@ -90,6 +91,14 @@ var brushPresets = []BrushPreset{
 		Kind: BrushTone, Name: "网点", Short: "网点",
 		Hardness: 1.0, Flow: 1.0, Spacing: 0.5,
 		MinSize: 0.15, SizeGamma: 1.0,
+		TipScale: 1.0,
+	},
+	{
+		// 混合画笔：偏软的圆头（硬边会把混色压成一块死色），
+		// 压感主要控流量，控制"轻扫多带色、重压多落色"的 SAI 手感。
+		Kind: BrushMixer, Name: "混合画笔", Short: "混合",
+		Hardness: 0.42, Flow: 1.0, Spacing: 0.08,
+		MinSize: 0.35, SizeGamma: 1.0, OpacityBy: 0.35,
 		TipScale: 1.0,
 	},
 }

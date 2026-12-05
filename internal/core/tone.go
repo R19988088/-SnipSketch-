@@ -219,7 +219,6 @@ func toneSegment(layer *Image, a, b Pt, ra, rb float64, prof ToneProfile, ink Co
 	return box
 }
 
-
 func applyToneCover(layer *Image, box Rect, cov []float64, prof ToneProfile, ink Color) {
 	pat := prof.Pattern
 	if pat < 1 || pat > 6 {

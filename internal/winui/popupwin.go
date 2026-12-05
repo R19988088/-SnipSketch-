@@ -192,8 +192,8 @@ func (p *popupWindow) upload(img *core.Image) {
 		}
 		ia := 255 - a
 		r := ((s>>16)&0xFF)*a + panelR*ia
-		g := ((s >> 8) & 0xFF) * a + panelG*ia
-		b := (s & 0xFF) * a + panelB*ia
+		g := ((s>>8)&0xFF)*a + panelG*ia
+		b := (s&0xFF)*a + panelB*ia
 		dst[i] = 0xFF000000 | (r/255)<<16 | (g/255)<<8 | (b / 255)
 	}
 }

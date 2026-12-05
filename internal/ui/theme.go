@@ -5,14 +5,14 @@ import "sketchshot/internal/core"
 // Theme 是工具条的全部视觉常量（100% DPI 下的逻辑像素）。
 type Theme struct {
 	// 面板
-	PanelRadius  float64
-	PanelPad     float64
-	PanelFill    core.Color
-	PanelStroke  core.Color
-	PanelShadow  float64
-	GlassTint    core.Color // 顶部高光
-	RowGap       float64
-	GroupGap     float64
+	PanelRadius float64
+	PanelPad    float64
+	PanelFill   core.Color
+	PanelStroke core.Color
+	PanelShadow float64
+	GlassTint   core.Color // 顶部高光
+	RowGap      float64
+	GroupGap    float64
 
 	// 按钮
 	BtnSide   float64

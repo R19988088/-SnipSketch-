@@ -12,18 +12,18 @@ import (
 )
 
 const (
-	wtDefBase   = 0x7FF0
+	wtDefBase     = 0x7FF0
 	wtiDefContext = 3
-	pkStatus    = 0x0002
-	pkTime      = 0x0004
-	pkCursor    = 0x0020
-	pkButtons   = 0x0040
-	pkX         = 0x0080
-	pkY         = 0x0100
-	pkPressure  = 0x0400
+	pkStatus      = 0x0002
+	pkTime        = 0x0004
+	pkCursor      = 0x0020
+	pkButtons     = 0x0040
+	pkX           = 0x0080
+	pkY           = 0x0100
+	pkPressure    = 0x0400
 	pkOrientation = 0x1000
-	cxoSystem   = 0x0001
-	cxoMessages = 0x0004
+	cxoSystem     = 0x0001
+	cxoMessages   = 0x0004
 )
 
 // GrazySAI / PhotoCraft 的 pen-test 用这一组位向驱动请求完整包：
@@ -31,12 +31,12 @@ const (
 const wtPacketData = pkStatus | pkTime | pkCursor | pkButtons | pkX | pkY | pkPressure | pkOrientation
 
 var (
-	wintabDLL   = syscall.NewLazyDLL("wintab32.dll")
-	pWTOpen     = wintabDLL.NewProc("WTOpenW")
-	pWTClose    = wintabDLL.NewProc("WTClose")
-	pWTPacket   = wintabDLL.NewProc("WTPacket")
-	pWTInfoW    = wintabDLL.NewProc("WTInfoW")
-	pWTOverlap  = wintabDLL.NewProc("WTOverlap")
+	wintabDLL  = syscall.NewLazyDLL("wintab32.dll")
+	pWTOpen    = wintabDLL.NewProc("WTOpenW")
+	pWTClose   = wintabDLL.NewProc("WTClose")
+	pWTPacket  = wintabDLL.NewProc("WTPacket")
+	pWTInfoW   = wintabDLL.NewProc("WTInfoW")
+	pWTOverlap = wintabDLL.NewProc("WTOverlap")
 )
 
 const (

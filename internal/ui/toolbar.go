@@ -56,6 +56,11 @@ const (
 	// 网点与液化在 picSSS 里用的是"尺寸 + 比例"和独立的液化直径。
 	ParamToneDiameter
 	ParamLiquifyDiameter
+	// 混合画笔的笔径与三个混色参数。
+	ParamMixWidth
+	ParamMixBlend
+	ParamMixDilution
+	ParamMixPersist
 )
 
 // ParamRow 是参数面板的一行：标签、当前值、范围、显示格式、回写键。
@@ -116,6 +121,11 @@ type ViewState struct {
 	TonePattern int
 	// ToneDiameter 是网点笔的笔径（px，默认 24）；ToneScale 是网屏比例（倍率，默认 1.00）。
 	ToneDiameter float64
+	// MixWidth / MixBlend / MixDilution / MixPersist 是混合画笔自己的笔径与混色参数。
+	MixWidth    float64
+	MixBlend    float64
+	MixDilution float64
+	MixPersist  float64
 	// LiquifyDiameter 是液化笔径（px，默认 120），与画笔直径互相独立。
 	LiquifyDiameter float64
 	// LiquifyMode 是液化模式：0 推动 / 1 膨胀 / 2 收缩。
@@ -273,6 +283,13 @@ func paramBlock(tool core.Tool, s float64) ([]scrubSpec, int) {
 	switch tool {
 	case core.ToolPen, core.ToolPencil, core.ToolEraser:
 		return []scrubSpec{{ParamWidth, 52 * s}}, 0
+	case core.ToolMix:
+		return []scrubSpec{
+			{ParamMixWidth, 52 * s},
+			{ParamMixBlend, 44 * s},
+			{ParamMixDilution, 44 * s},
+			{ParamMixPersist, 44 * s},
+		}, 0
 	case core.ToolTone:
 		return []scrubSpec{
 			{ParamToneDiameter, 58 * s},
@@ -303,6 +320,14 @@ func scrubValueText(key ParamKey, st ViewState) string {
 		return itoa(int(st.BucketTolerance*100 + 0.5))
 	case ParamLiquifyDiameter:
 		return itoa(int(st.LiquifyDiameter + 0.5))
+	case ParamMixWidth:
+		return itoa(int(st.MixWidth + 0.5))
+	case ParamMixBlend:
+		return "混" + itoa(int(st.MixBlend*100+0.5))
+	case ParamMixDilution:
+		return "稀" + itoa(int(st.MixDilution*100+0.5))
+	case ParamMixPersist:
+		return "持" + itoa(int(st.MixPersist*100+0.5))
 	}
 	return ""
 }
@@ -444,6 +469,13 @@ func ParamRows(st ViewState) []ParamRow {
 	case core.ToolMosaic:
 		return []ParamRow{
 			{Label: "块大小", Value: st.MosaicBlock, Min: 3, Max: 64, Format: formatPx, Key: ParamMosaicBlock},
+		}
+	case core.ToolMix:
+		return []ParamRow{
+			{Label: "大小", Value: st.MixWidth, Min: 1, Max: 500, Format: formatPx, Key: ParamMixWidth},
+			{Label: "混色", Value: st.MixBlend, Min: 0, Max: 1, Format: formatPct, Key: ParamMixBlend},
+			{Label: "稀释", Value: st.MixDilution, Min: 0, Max: 1, Format: formatPct, Key: ParamMixDilution},
+			{Label: "持久", Value: st.MixPersist, Min: 0, Max: 1, Format: formatPct, Key: ParamMixPersist},
 		}
 	}
 	return nil
@@ -711,6 +743,8 @@ func toolValueText(t core.Tool, st ViewState) string {
 	switch t {
 	case core.ToolPen, core.ToolPencil:
 		return itoa(int(st.Width + 0.5))
+	case core.ToolMix:
+		return itoa(int(st.MixWidth + 0.5))
 	case core.ToolTone:
 		return f1(st.ToneScale) + " " + itoa(int(st.ToneDensity+0.5))
 	}

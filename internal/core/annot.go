@@ -12,6 +12,10 @@ const (
 	ToolEllipse
 	ToolArrow
 	ToolPen
+	// ToolMix 是混合画笔（SAI 混色笔）：每一印章先读笔下方画布平均色，
+	// 按"混色 / 稀释 / 持久"三个参数把颜料和画布搅在一起再落笔。
+	// 它和普通画笔（ToolPen）是两个独立工具，参数也各自独立。
+	ToolMix
 	ToolPencil
 	ToolMarker
 	ToolAirbrush
@@ -30,7 +34,7 @@ const (
 
 func (t Tool) IsBrush() bool {
 	switch t {
-	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
+	case ToolPen, ToolMix, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
 		return true
 	}
 	return false
@@ -38,6 +42,8 @@ func (t Tool) IsBrush() bool {
 
 func (t Tool) BrushKind() BrushKind {
 	switch t {
+	case ToolMix:
+		return BrushMixer
 	case ToolPencil:
 		return BrushPencil
 	case ToolAirbrush:
@@ -75,6 +81,8 @@ func (t Tool) Name() string {
 		return "箭头"
 	case ToolPen:
 		return "画笔"
+	case ToolMix:
+		return "混合画笔"
 	case ToolPencil:
 		return "铅笔"
 	case ToolAirbrush:
@@ -117,6 +125,8 @@ func (t Tool) Shortcut() byte {
 		return 'A'
 	case ToolPen:
 		return 'P'
+	case ToolMix:
+		return 'J'
 	case ToolPencil:
 		return 'B'
 	case ToolAirbrush:
@@ -147,10 +157,11 @@ func (t Tool) Shortcut() byte {
 	return 0
 }
 
-// 工具条上的排列顺序，严格对齐 picSSS 画布工具条：
-// 移动 / 橡皮 / 画笔 / 铅笔 / 网点 / 填充 / 液化。
+// 工具条上的排列顺序，对齐 picSSS 画布工具条：
+// 移动 / 橡皮 / 画笔 / 混合画笔 / 铅笔 / 网点 / 填充 / 液化。
+// 混合画笔紧跟普通画笔，两者参数各自独立（picSSS 只有普通画笔，混合画笔是后加的）。
 var ToolOrder = []Tool{
-	ToolSelect, ToolEraser, ToolPen, ToolPencil, ToolTone, ToolBucket, ToolLiquify,
+	ToolSelect, ToolEraser, ToolPen, ToolMix, ToolPencil, ToolTone, ToolBucket, ToolLiquify,
 }
 
 // Item 是一条标注。
@@ -190,6 +201,15 @@ type Item struct {
 	BucketSet bool
 	// Block 是马赛克块边长（px）；<=0 时退回到 Width。
 	Block int
+	// MixBlend / MixDilution / MixPersist 是混合画笔的三个混色参数（0..1）；
+	// MixSet 为真时按记录值重放，否则用默认值。
+	MixBlend    float64
+	MixDilution float64
+	MixPersist  float64
+	MixSet      bool
+	// Pressures 记录混合画笔每个节点的压感：混色按压力缩放，重放必须用同一组压力，
+	// 否则撤销重绘时同一笔的颜色会跑偏。
+	Pressures []float64
 
 	// Seq 是网点 Item 的稳定编号（撤销/擦除后下标会变，编号不会）。
 	Seq uint64
@@ -294,6 +314,8 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 		drawArrow(layer, it.Start, it.End, maxF(1, it.Width), it.Color)
 	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
 		RenderStrokeItem(layer, it)
+	case ToolMix:
+		it.Box = MixReplay(layer, it)
 	case ToolTone:
 		prof := ItemToneProfile(it)
 		it.Box = ToneApply(layer, it.Points, it.Widths, prof, it.Color)
@@ -326,7 +348,7 @@ func ItemBounds(it *Item, txt TextRenderer) Rect {
 	switch it.Tool {
 	case ToolRect, ToolEllipse, ToolHighlight, ToolMosaic:
 		return normalizeRect(it.Start, it.End).Expand(int(it.Width) + 4)
-	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
+	case ToolPen, ToolMix, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
 		// 画笔没有 Box，必须按几何算。返回空矩形会让局部重放直接跳过这条笔，
 		// 结果就是"调一下网点密度，别的笔迹被清掉"。
 		if len(it.Points) == 0 {
@@ -703,7 +725,7 @@ func HitItem(it *Item, p Pt, tolerance float64) bool {
 		return abs(p.X-it.Start.X) < 80+tolerance && abs(p.Y-it.Start.Y) < 30+tolerance
 	case ToolNumber:
 		return p.Dist(it.Start) <= maxF(12, it.FontSize*0.9)+tolerance
-	case ToolPen, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
+	case ToolPen, ToolMix, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
 		for i := 1; i < len(it.Points); i++ {
 			if distToSegment(p, it.Points[i-1], it.Points[i]) <= it.Width/2+tolerance {
 				return true

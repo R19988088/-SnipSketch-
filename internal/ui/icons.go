@@ -75,6 +75,20 @@ func drawToolIcon(im *core.Image, tool core.Tool, cx, cy, size float64, c core.C
 			{cx + 4.8*u, cy + 0.4*u},
 		}, lw, c)
 
+	case core.ToolMix:
+		// 混合画笔：画笔笔头 + 两团互相渗开的色斑（一眼能和普通画笔区分开）
+		im.StrokeRoundRectF(core.FRect{cx - 1.6*u, cy - 8.8*u, 3.2 * u, 5.4 * u}, 1.1*u, lw, c)
+		im.StrokeRoundRectF(core.FRect{cx - 4.4*u, cy - 3.4*u, 8.8 * u, 3.0 * u}, 1.1*u, lw, c)
+		im.FillPolygon([]core.Pt{
+			{cx - 4.4*u, cy - 0.6*u},
+			{cx + 4.4*u, cy - 0.6*u},
+			{cx + 2.8*u, cy + 2.6*u},
+			{cx - 2.8*u, cy + 2.6*u},
+		}, core.RGBA(c.R, c.G, c.B, 110))
+		im.FillCircle(cx-2.4*u, cy+5.0*u, 2.6*u, core.RGBA(c.R, c.G, c.B, 200))
+		im.FillCircle(cx+2.4*u, cy+6.0*u, 2.2*u, core.RGBA(c.R, c.G, c.B, 120))
+		im.StrokeCircle(cx+2.4*u, cy+6.0*u, 2.2*u, lw, c)
+
 	case core.ToolPencil:
 		// 细铅笔：斜笔杆 + 笔尖 + 浅色橡皮头
 		im.StrokeSegment(core.Pt{cx - 4.6*u, cy + 7.4*u}, core.Pt{cx + 4.8*u, cy - 6.8*u}, 4.0*u, core.RGBA(c.R, c.G, c.B, 210))

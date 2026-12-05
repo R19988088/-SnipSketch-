@@ -46,8 +46,8 @@ func (r Rect) Center() (int, int) { return r.X + r.W/2, r.Y + r.H/2 }
 // Pt 是浮点坐标点。
 type Pt struct{ X, Y float64 }
 
-func (p Pt) Add(q Pt) Pt  { return Pt{p.X + q.X, p.Y + q.Y} }
-func (p Pt) Sub(q Pt) Pt  { return Pt{p.X - q.X, p.Y - q.Y} }
+func (p Pt) Add(q Pt) Pt { return Pt{p.X + q.X, p.Y + q.Y} }
+func (p Pt) Sub(q Pt) Pt { return Pt{p.X - q.X, p.Y - q.Y} }
 func (p Pt) Dist(q Pt) float64 {
 	dx, dy := p.X-q.X, p.Y-q.Y
 	return sqrt(dx*dx + dy*dy)

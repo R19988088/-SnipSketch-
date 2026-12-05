@@ -6,6 +6,7 @@ package winui
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +21,12 @@ import (
 
 type settingsData struct {
 	SaveDir string `json:"save_dir"`
+	// 画笔默认值：普通画笔（width）与混合画笔（mix*）各一份，设置页里分开摆。
+	Width       *float64 `json:"width,omitempty"`
+	MixWidth    *float64 `json:"mixWidth,omitempty"`
+	MixBlend    *float64 `json:"mixBlend,omitempty"`
+	MixDilution *float64 `json:"mixDilution,omitempty"`
+	MixPersist  *float64 `json:"mixPersist,omitempty"`
 }
 
 var (
@@ -69,16 +76,73 @@ func setSaveDir(dir string) error {
 	return persistSettings(settingsFile(), cur)
 }
 
-// persistSettings 把配置写到指定路径（测试里会换成临时文件）。
+// persistSettings 把 save_dir 写回指定路径（测试里会换成临时文件）。
+// 只合并这一个键：同一个文件里还有画笔参数（app 包写），整份覆盖会把它们抹掉。
 func persistSettings(p string, s settingsData) error {
+	if err := patchSettingsFile(p, map[string]any{"save_dir": s.SaveDir}); err != nil {
+		return err
+	}
+	if s.Width != nil || s.MixWidth != nil || s.MixBlend != nil || s.MixDilution != nil || s.MixPersist != nil {
+		patch := map[string]any{}
+		if s.Width != nil {
+			patch["width"] = *s.Width
+		}
+		if s.MixWidth != nil {
+			patch["mixWidth"] = *s.MixWidth
+		}
+		if s.MixBlend != nil {
+			patch["mixBlend"] = *s.MixBlend
+		}
+		if s.MixDilution != nil {
+			patch["mixDilution"] = *s.MixDilution
+		}
+		if s.MixPersist != nil {
+			patch["mixPersist"] = *s.MixPersist
+		}
+		return patchSettingsFile(p, patch)
+	}
+	return nil
+}
+
+// patchSettingsFile 把若干字段合并进 settings.json，保留文件里其它字段。
+func patchSettingsFile(p string, patch map[string]any) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	raw, err := json.MarshalIndent(s, "", "  ")
+	cur := map[string]json.RawMessage{}
+	if raw, err := os.ReadFile(p); err == nil {
+		_ = json.Unmarshal(raw, &cur)
+	}
+	if cur == nil {
+		cur = map[string]json.RawMessage{}
+	}
+	for k, v := range patch {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		cur[k] = b
+	}
+	raw, err := json.MarshalIndent(cur, "", "  ")
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(p, raw, 0o644)
+}
+
+// readSettingsNow 强制重读一遍配置。设置页每次打开都读最新的，
+// 否则进程里缓存的 settingsCur 会让刚在工具条改过的笔宽显示成旧值。
+func readSettingsNow() settingsData {
+	var s settingsData
+	raw, err := os.ReadFile(settingsFile())
+	if err != nil {
+		return s
+	}
+	_ = json.Unmarshal(raw, &s)
+	settingsMu.Lock()
+	settingsCur = s
+	settingsMu.Unlock()
+	return s
 }
 
 // defaultSaveDir 是没有配置时的默认目录：图片\速写截图。
@@ -126,6 +190,7 @@ const (
 	bsDefPushButton = 0x00000001
 
 	dtLeft      = 0x0000
+	dtRight     = 0x0002
 	dtPathEllip = 0x00002000
 
 	hwndNotTopmost   = ^uintptr(1) // -2
@@ -165,6 +230,24 @@ type settingsState struct {
 	scale     float64
 	w, h      int
 	pathText  string
+	// 画笔两组滑块：普通画笔（大小）与混合画笔（大小/混色/稀释/持久）。
+	rows          []settingsRow
+	dragRow       int
+	lastPatchSave bool
+}
+
+// settingsRow 是设置页里一行手绘滑块。key 是写进 settings.json 的字段名；
+// pct 为真时界面上按百分比显示，落盘仍是 0..1。
+type settingsRow struct {
+	Label  string
+	Key    string
+	Pct    bool
+	Min    float64
+	Max    float64
+	Val    float64
+	Y      int
+	X0, X1 int
+	H      int
 }
 
 // OpenSettings 在当前线程直接跑设置页（命令行 --settings 用），窗口关掉才返回。
@@ -208,7 +291,8 @@ func runSettingsWindow() {
 		scale = float64(dpi) / 96
 	}
 
-	st := &settingsState{scale: scale, w: int(520 * scale), h: int(214 * scale), pathText: currentSaveDir()}
+	st := &settingsState{scale: scale, w: int(520 * scale), h: int(424 * scale), pathText: currentSaveDir()}
+	st.rows = buildBrushRows(st)
 	style := uintptr(wsOverlapped | wsCaption | wsSysMenu)
 
 	var wr rect
@@ -349,6 +433,37 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 
+	case 0x0201: // WM_LBUTTONDOWN：落在滑块行上就开始拖
+		if st != nil {
+			x, y := lparamXY(lParam)
+			for i := range st.rows {
+				r := &st.rows[i]
+				pad := int(7 * st.scale)
+				if y >= r.Y-pad && y <= r.Y+r.H+pad {
+					st.dragRow = i
+					pSetCapture.Call(hwnd)
+					settingsRowFromX(st, i, x)
+					break
+				}
+			}
+		}
+		return 0
+
+	case 0x0200: // WM_MOUSEMOVE：按住左键才跟手
+		if st != nil && st.dragRow >= 0 && wParam&1 != 0 {
+			x, _ := lparamXY(lParam)
+			settingsRowFromX(st, st.dragRow, x)
+		}
+		return 0
+
+	case 0x0202: // WM_LBUTTONUP：松手才落盘，拖动过程不写文件
+		if st != nil && st.dragRow >= 0 {
+			st.dragRow = -1
+			pReleaseCapture.Call()
+			settingsSaveBrush(st)
+		}
+		return 0
+
 	case wmKeyDownS:
 		if wParam == 0x1B { // VK_ESCAPE
 			pDestroyWindow.Call(hwnd)
@@ -372,6 +487,179 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	}
 	r, _, _ := pDefWindowProcW.Call(hwnd, message, wParam, lParam)
 	return r
+}
+
+// lparamXY 把鼠标消息里的 lParam 拆成客户区坐标（低 16 位 x、高 16 位 y，有符号）。
+func lparamXY(l uintptr) (int, int) {
+	x := int(int16(uint16(l & 0xFFFF)))
+	y := int(int16(uint16((l >> 16) & 0xFFFF)))
+	return x, y
+}
+
+// buildBrushRows 按配置生成两组滑块：普通画笔一组、混合画笔四行。
+// 位置按 DPI 缩放算好，鼠标命中和绘制共用同一份矩形，改布局只改这里。
+func buildBrushRows(st *settingsState) []settingsRow {
+	s := st.scale
+	cfg := readSettingsNow()
+	num := func(p *float64, def, lo, hi float64) float64 {
+		if p != nil && *p >= lo && *p <= hi {
+			return *p
+		}
+		return def
+	}
+	x0 := int(96 * s)
+	x1 := st.w - int(92*s)
+	h := int(26 * s)
+	row := func(y float64, label, key string, pct bool, min, max, val float64) settingsRow {
+		return settingsRow{Label: label, Key: key, Pct: pct, Min: min, Max: max, Val: val,
+			Y: int(y * s), X0: x0, X1: x1, H: h}
+	}
+	return []settingsRow{
+		row(160, "大小", "width", false, 1, 500, num(cfg.Width, 4, 1, 500)),
+		row(240, "大小", "mixWidth", false, 1, 500, num(cfg.MixWidth, 16, 1, 500)),
+		row(272, "混色", "mixBlend", true, 0, 1, num(cfg.MixBlend, 0.6, 0, 1)),
+		row(300, "稀释", "mixDilution", true, 0, 1, num(cfg.MixDilution, 0, 0, 1)),
+		row(328, "持久", "mixPersist", true, 0, 1, num(cfg.MixPersist, 0.5, 0, 1)),
+	}
+}
+
+// settingsRowFromX 按滑块轨道上的横坐标更新某一行取值（整数像素 / 整数百分比）。
+func settingsRowFromX(st *settingsState, i, x int) {
+	if i < 0 || i >= len(st.rows) {
+		return
+	}
+	r := &st.rows[i]
+	frac := 0.0
+	if r.X1 > r.X0 {
+		frac = float64(x-r.X0) / float64(r.X1-r.X0)
+	}
+	if frac < 0 {
+		frac = 0
+	}
+	if frac > 1 {
+		frac = 1
+	}
+	v := r.Min + frac*(r.Max-r.Min)
+	if r.Pct {
+		v = math.Round(v*100) / 100
+	} else {
+		v = math.Round(v)
+	}
+	if v != r.Val {
+		r.Val = v
+		pInvalidateRect.Call(st.hwnd, 0, 0)
+	}
+}
+
+// settingsSaveBrush 把两组滑块写回 settings.json（只合并这几个键）。
+func settingsSaveBrush(st *settingsState) {
+	patch := map[string]any{}
+	for _, r := range st.rows {
+		v := r.Val
+		if r.Pct {
+			v = v // 已按 0.01 步进取整，直接落 0..1
+		}
+		patch[r.Key] = v
+	}
+	if err := patchSettingsFile(settingsFile(), patch); err != nil {
+		messageBox("速写截图", "保存画笔设置失败："+err.Error())
+	}
+	readSettingsNow()
+}
+
+// drawBrushSections 画"画笔"区块：分节标题 + 两组滑块 + 数值。
+func drawBrushSections(hdc uintptr, st *settingsState, w int) {
+	s := st.scale
+	accent := mkColor(40, 124, 255)
+	label := mkColor(31, 34, 38)
+	muted := mkColor(107, 114, 128)
+	trackBg := mkColor(224, 226, 231)
+
+	text := func(str string, x, y, right int, color uintptr, font uintptr, dt uintptr) {
+		pSetTextColor.Call(hdc, color)
+		pSelectObject.Call(hdc, font)
+		r := rect{int32(x), int32(y), int32(right), int32(y) + int32(22*s)}
+		pDrawTextW.Call(hdc, uintptr(unsafe.Pointer(utf16Ptr(str))), ^uintptr(0),
+			uintptr(unsafe.Pointer(&r)), dtLeft|dtVCenter|dtSingleLine|dt)
+	}
+
+	// 区块标题
+	text("画笔", int(24*s), int(118*s), w, label, st.fontLabel, 0)
+	text("普通画笔", int(24*s), int(142*s), w, muted, st.fontHint, 0)
+	text("混合画笔", int(24*s), int(196*s), w, label, st.fontLabel, 0)
+	text("混色 / 稀释 / 持久 只影响混合画笔。",
+		int(24*s), int(212*s), w, muted, st.fontHint, 0)
+
+	bg, _, _ := pCreateSolidBrush.Call(trackBg)
+	for _, r := range st.rows {
+		// 轨道
+		ty := r.Y + r.H/2 - int(2*s)
+		track := rect{int32(r.X0), int32(ty), int32(r.X1), int32(ty + int(4*s))}
+		pFillRect.Call(hdc, uintptr(unsafe.Pointer(&track)), bg)
+		// 已填充部分
+		frac := (r.Val - r.Min) / (r.Max - r.Min)
+		if frac > 1 {
+			frac = 1
+		}
+		if frac < 0 {
+			frac = 0
+		}
+		ac, _, _ := pCreateSolidBrush.Call(accent)
+		kx := kx0(r, frac, s)
+		fill := rect{int32(r.X0), int32(ty), int32(kx), int32(ty + int(4*s))}
+		pFillRect.Call(hdc, uintptr(unsafe.Pointer(&fill)), ac)
+		// 圆钮
+		cy := r.Y + r.H/2
+		rad := int(8 * s)
+		pen, _, _ := pCreatePen.Call(0, 1, accent)
+		oldPen, _, _ := pSelectObject.Call(hdc, pen)
+		oldBr, _, _ := pSelectObject.Call(hdc, ac)
+		pEllipse.Call(hdc, uintptr(int32(kx-rad)), uintptr(int32(cy-rad)),
+			uintptr(int32(kx+rad)), uintptr(int32(cy+rad)))
+		pSelectObject.Call(hdc, oldPen)
+		pSelectObject.Call(hdc, oldBr)
+		pDeleteObject.Call(pen)
+		pDeleteObject.Call(ac)
+		// 标签在轨道左侧
+		text(r.Label, int(24*s), r.Y-int(3*s), r.X0-int(8*s), muted, st.fontHint, 0)
+		// 数值
+		val := formatRowValue(r)
+		text(val, r.X1+int(10*s), r.Y-int(3*s), w-int(24*s), accent, st.fontHint, dtRight)
+	}
+	pDeleteObject.Call(bg)
+}
+
+func kx0(r settingsRow, frac float64, s float64) int {
+	return int(float64(r.X0) + float64(r.X1-r.X0)*frac)
+}
+
+func formatRowValue(r settingsRow) string {
+	if r.Pct {
+		return itoaInt(int(r.Val*100+0.5)) + "%"
+	}
+	return itoaInt(int(r.Val+0.5)) + " px"
+}
+
+func itoaInt(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	var b [12]byte
+	i := len(b)
+	for v > 0 {
+		i--
+		b[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
 }
 
 func paintSettings(st *settingsState) {
@@ -429,6 +717,13 @@ func paintSettings(st *settingsState) {
 	pDrawTextW.Call(hdc, uintptr(unsafe.Pointer(utf16Ptr(st.pathText))), ^uintptr(0),
 		uintptr(unsafe.Pointer(&tr)), dtLeft|dtVCenter|dtSingleLine|dtPathEllip)
 	pSelectObject.Call(hdc, old)
+
+	// 分割线 + 画笔区块
+	line, _, _ := pCreateSolidBrush.Call(mkColor(232, 234, 238))
+	div := rect{int32(24 * s), int32(108 * s), int32(w - int(24*s)), int32(108*s) + int32(s)}
+	pFillRect.Call(hdc, uintptr(unsafe.Pointer(&div)), line)
+	pDeleteObject.Call(line)
+	drawBrushSections(hdc, st, w)
 }
 
 // ---------- 选择目录对话框 ----------
