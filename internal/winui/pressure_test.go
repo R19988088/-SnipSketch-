@@ -12,8 +12,6 @@ func TestMousePressureIsAlwaysFull(t *testing.T) {
 		wtAt:       time.Now(),
 		wtDown:     true,
 		wtPressure: 0.2,
-		penHas:     true,
-		penLast:    0.2,
 		strokeOn:   true,
 	}
 	p, src := w.penPressure(false, 1, false, true)
@@ -75,13 +73,11 @@ func TestMouseContactResetsPenPressure(t *testing.T) {
 		wtDown:     true,
 		wtPressure: 0.2,
 		wtSeenDown: true,
-		penHas:     true,
-		penLast:    0.2,
 	}
 	w.resetPenPressureForMouse()
-	if w.wtDown || w.wtPressure != 0 || w.wtSeenDown || w.penHas || w.penLast != 0 {
-		t.Fatalf("鼠标按下后仍残留笔压状态: down=%v pressure=%v seen=%v has=%v last=%v",
-			w.wtDown, w.wtPressure, w.wtSeenDown, w.penHas, w.penLast)
+	if w.wtDown || w.wtPressure != 0 || w.wtSeenDown {
+		t.Fatalf("鼠标按下后仍残留笔压状态: down=%v pressure=%v seen=%v",
+			w.wtDown, w.wtPressure, w.wtSeenDown)
 	}
 	if !w.wtAt.IsZero() {
 		t.Fatal("鼠标按下后应让 WT 采样时间失效，逼下一支笔重新取包")
@@ -96,8 +92,6 @@ func TestNoContactDoesNotAcceptPressure(t *testing.T) {
 		wtDown:     true,
 		wtPressure: 0.8,
 		wtSeenDown: true,
-		penHas:     true,
-		penLast:    0.2,
 	}
 	p, src := w.penPressure(true, 0.63, true, false)
 	if p == 0.63 || p == 0.8 {
@@ -105,9 +99,6 @@ func TestNoContactDoesNotAcceptPressure(t *testing.T) {
 	}
 	if src != "未接触" {
 		t.Fatalf("未接触来源应为未接触，得到 %q", src)
-	}
-	if w.penLast != 0.2 || !w.penHas {
-		t.Fatalf("未接触不能改写本笔保持压力，得到 has=%v last=%v", w.penHas, w.penLast)
 	}
 }
 
@@ -158,11 +149,25 @@ func TestPenPrefersCurrentInkOverStaleWT(t *testing.T) {
 		wtDown:     false,
 		wtPressure: 0,
 		wtSeenDown: true,
-		penHas:     true,
-		penLast:    0.2,
 	}
 	p, src := w.penPressure(true, 0.63, true, true)
 	if p != 0.63 || src != "Ink" {
 		t.Fatalf("切回数位板时应使用当前 Ink 压力 0.63，得到 %v（来源 %s）", p, src)
+	}
+}
+
+// 接触中两路都没有当前采样时直接返回中性值，不能沿用上一帧的高压力。
+func TestPenPressureDoesNotHoldPreviousValue(t *testing.T) {
+	now := time.Now()
+	w := Window{
+		wtCtx:        1,
+		wtAt:         now.Add(-300 * time.Millisecond), // 已过期
+		wtDown:       false,
+		wtPressure:   0,
+		penContactAt: now,
+	}
+	p, src := w.penPressure(true, 0, false, true)
+	if p != 0.05 || src != "无当前压力" {
+		t.Fatalf("没有当前采样时应返回中性值 0.05，得到 %v（来源 %s）", p, src)
 	}
 }
