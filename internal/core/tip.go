@@ -31,13 +31,14 @@ type triStamp struct {
 	nx, ny, off [3]float64
 }
 
-// newTriStamp 是"顶点朝下"的静态三角，用于覆盖率单测和没有方向的首章。
+// newTriStamp 是顶点朝下的三角，供覆盖率单测和没有方向时使用。
 func newTriStamp(r float64) triStamp {
 	return newTriStampDir(r, 0, 1)
 }
 
-// newTriStampDir 让三角顶点指向运笔方向 (dx,dy)（单位向量）。
-// 固定朝向的三角在急转弯处只有尖角相接，笔迹会断开；跟着方向转才能像笔尖一样连续。
+// newTriStampDir 把三角摆到这一段的方向 (dx,dy)（单位向量）。
+// 三角只是一个沿路径移动的图形：每段都按该段方向摆正，起点和终点都落章，
+// 折点两侧自然叠住；这里不判断转角，也不补任何接头。
 func newTriStampDir(r, dx, dy float64) triStamp {
 	var t triStamp
 	if r <= 0 {

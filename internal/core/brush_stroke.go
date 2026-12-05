@@ -69,9 +69,6 @@ type Stroke struct {
 	// mixPath 记录混合画笔真正落过的采样节点（稳定器输出，不是原始鼠标点）。
 	// 手绘和重绘必须用同一串节点，否则撤销一次混色结果就会变。
 	mixPath []MixNode
-	// lastDirX/Y 是上一段运笔方向，三角笔头在折点补圆角接头时用来判断是否转向。
-	lastDirX, lastDirY float64
-	dirSet             bool
 }
 
 func NewStroke(mask *Mask, dst *Image, offsetX, offsetY int, kind BrushKind, c Color, width float64, ps PressureSettings, seed uint32) *Stroke {

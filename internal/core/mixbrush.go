@@ -60,8 +60,8 @@ func mixBoost(w float64, n int) float64 {
 	return w + (1-w)*w*(float64(n)/20)*0.8
 }
 
-// mixDab 是一颗待落的章。DX/DY 是运笔方向（单位向量），三角笔头跟着它转。
-// Round 为真时强制圆形（三角笔头在折点补的圆角接头）。
+// mixDab 是一颗待落的章。DX/DY 是这一段的方向（单位向量），三角图形跟着移动方向摆正。
+// Round 为真时按圆点落（只有起笔那一颗用，避免还没有方向时三角支出尖角）。
 type mixDab struct {
 	X, Y     float64
 	R        float64
@@ -217,7 +217,8 @@ func (s *Stroke) mixNode(p Pt, r, flow, pressure float64) []Rect {
 		s.lastStamp = p
 		s.lastRadius = r
 		s.stampSet = true
-		// 起笔还没方向，三角硬朝下会在起笔处支出一根尖；先用圆头落一颗，等第一段再按方向铺三角。
+		// 起笔还没方向，三角先按固定朝向落会在起笔处支出一根尖；先落一颗圆点，
+		// 第一段从起点再按方向铺三角，盖住圆点。
 		dirty := s.mixDab(p.X, p.Y, r, flow, pressure, 0, 1, true)
 		if dirty.Empty() {
 			return nil
@@ -269,19 +270,9 @@ func (s *Stroke) mixSegment(a Pt, ra float64, b Pt, rb, flow, pressure float64) 
 		dy = (b.Y - a.Y) / dist
 	}
 	var dirty Rect
-	// 三角笔头折得比较急时，两段三角只在尖角处相接，外侧会留下缺口。
-	// 在折点补一颗 0.9r 的圆接头（不超出三角底边宽度），转角就连续了。
-	if s.Tip == TipTriangle && s.Mix != nil && s.Mix.params.Pure {
-		if s.dirSet && s.lastDirX*dx+s.lastDirY*dy < 0.96 {
-			joinR := ra * 0.9
-			if joinR < 0.5 {
-				joinR = 0.5
-			}
-			dirty = unionRect(dirty, s.mixDab(a.X, a.Y, joinR, flow, pressure, 0, 1, true))
-		}
-		s.lastDirX, s.lastDirY, s.dirSet = dx, dy, true
-	}
-	for i := 1; i <= steps; i++ {
+	// 图形沿这一段从 a 移到 b：起点和终点都落章（i=0 也落）。
+	// 折点两侧各落一颗，转角处自然叠住；这里不做任何角判断。
+	for i := 0; i <= steps; i++ {
 		t := float64(i) / float64(steps)
 		px := lerp(a.X, b.X, t)
 		py := lerp(a.Y, b.Y, t)

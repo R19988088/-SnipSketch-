@@ -97,7 +97,7 @@ func TestTriangleTipLiveEqualsRebuild(t *testing.T) {
 	}
 }
 
-// 三角笔头急转弯：折点外侧要补上圆角接头，不能只靠两个尖角相接留下断口。
+// 三角笔头急转弯：每段起点、终点都落章，折点两侧自然叠住，不能断开。
 func TestTriangleTipTurnStaysConnected(t *testing.T) {
 	a := newTestApp(t)
 	a.Tool = core.ToolPen
@@ -117,7 +117,7 @@ func TestTriangleTipTurnStaysConnected(t *testing.T) {
 		}
 	}
 
-	// 折点正上方 51px：只有圆角接头能盖到。
+	// 折点正上方 51px：靠折点两侧的三角叠出来，不能只靠一个尖角。
 	if c := a.Layer.At(int(top.X), int(top.Y)-51); c.A == 0 {
 		t.Fatalf("三角笔头转角处有断口: %v", c)
 	}
