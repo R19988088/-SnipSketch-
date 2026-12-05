@@ -37,3 +37,20 @@ func TestPenFirstDabPressure(t *testing.T) {
 		t.Fatalf("鼠标按下不应套用笔的第一针压力，得到 %v", p)
 	}
 }
+
+// 输入类型必须以 PointerType 为准：有的驱动在鼠标上也让
+// GetPointerPenInfo 返回成功，旧逻辑会把鼠标当笔，结果鼠标笔径变成 1px。
+func TestPointerIsPenUsesPointerType(t *testing.T) {
+	if pointerIsPen(pointerTypeMouse, true) {
+		t.Fatal("鼠标不能因为 penInfo 成功就被当成笔")
+	}
+	if !pointerIsPen(pointerTypePen, false) {
+		t.Fatal("PointerType 是笔时，即使首帧 penInfo 失败也必须按笔处理")
+	}
+	if pointerIsPen(pointerTypeTouch, true) {
+		t.Fatal("触摸不能当成笔")
+	}
+	if !pointerIsPen(0, true) {
+		t.Fatal("PointerType 未知时应回退到 penInfo")
+	}
+}

@@ -27,6 +27,12 @@ const (
 	// penFirstDabPressure 是数位板每次落笔第一针的固定压力。
 	// 驱动/指针 API 的首个按下包压力经常是 0 或滞后值，不能拿它定第一颗章。
 	penFirstDabPressure = 0.01
+	// POINTER_TYPE 的取值：笔 3、触摸 2、鼠标 4、触摸板 5。
+	// GetPointerPenInfo 在个别驱动/首包上会误报成功，不能只凭它判断是不是笔。
+	pointerTypeTouch    = 2
+	pointerTypePen      = 3
+	pointerTypeMouse    = 4
+	pointerTypeTouchpad = 5
 )
 
 // pendingOutputs 记录还在后台写剪贴板/存盘的任务。窗口消息循环退出前必须等它们写完，
@@ -829,6 +835,19 @@ func firstDabPressure(pen bool, message uintptr, pressure float64) float64 {
 	return pressure
 }
 
+// pointerIsPen 用 POINTER_INFO.PointerType 判断输入是不是笔。
+// 不能只看 GetPointerPenInfo 的返回值：部分驱动在鼠标指针上也会返回成功，
+// 或笔的第一帧还没填好 pen 信息，会把鼠标当笔、把笔当鼠标，首针和笔径都跟着错。
+func pointerIsPen(pointerType uint32, penInfoOK bool) bool {
+	switch pointerType {
+	case pointerTypePen:
+		return true
+	case pointerTypeTouch, pointerTypeMouse, pointerTypeTouchpad:
+		return false
+	}
+	return penInfoOK
+}
+
 func (w *Window) handlePointer(message, wParam uintptr) bool {
 	done := traceEnter("handlePointer")
 	defer done()
@@ -853,7 +872,7 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 			ink = 1
 		}
 	}
-	isPen := penOK != 0
+	isPen := pointerIsPen(pi.PointerType, penOK != 0)
 	// 落笔这一帧就要把"正在笔画"标上：驱动常常晚一帧才给按下包，
 	// 不提前标，首帧只能拿到兜底压力，起笔就有一个细头。
 	if message == wmPointerDown {
@@ -868,7 +887,8 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	// 鼠标消息会被 80ms 去重永久压掉，表现就是笔碰过以后鼠标点不中画笔、也拖不动尺寸。
 	contact := message == wmPointerDown || message == wmPointerUp || w.strokeOn
 	w.notePointerActivity(contact)
-	// 所有指针事件都记，pointerType 能区分笔(1)/触摸(2)/鼠标(3)
+	// 所有指针事件都记，pointerType 能区分笔(3)/触摸(2)/鼠标(4)
+	// 判断输入类型以 PointerType 为准，pen 信息只用于取压。
 	w.notePenSample(pen, pen.PenMask, pressure)
 
 	switch message {
