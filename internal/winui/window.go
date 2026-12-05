@@ -877,6 +877,11 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 		// 又在同一点起第二笔，第一帧就会叠两遍。
 		return true
 	}
+	if message == wmPointerDown && w.pointerDown {
+		// 同一次接触的重复 Pointer down 不能再走一次 PointerDown：
+		// beginAnnotation 会重置 mask 并在同一点重新起笔，看起来就是首帧叠了一层。
+		return true
+	}
 	var pen pointerPenInfo
 	// GetPointerPenInfo 只有两个参数：(pointerId, *POINTER_PEN_INFO)。
 	// penMask 是结构体里的出参，不是入参；多传一个参数会让系统把 4 字节的 mask 地址当结构体写，直接写穿栈。
