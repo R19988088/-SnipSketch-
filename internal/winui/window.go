@@ -71,6 +71,7 @@ type Window struct {
 
 	lastPaint    time.Time
 	pointerDown  bool
+	mouseDown    bool
 	dragging     bool
 	paintPending bool
 	penBuf       []string
@@ -870,6 +871,12 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	if r == 0 {
 		return false
 	}
+	if w.mouseDown {
+		// HandleMouse 已经拥有这次接触，Pointer 消息只是它的兼容副本。
+		// 两个方向都必须互斥；否则先到的鼠标 down 会起一笔，后到的 Pointer down
+		// 又在同一点起第二笔，第一帧就会叠两遍。
+		return true
+	}
 	var pen pointerPenInfo
 	// GetPointerPenInfo 只有两个参数：(pointerId, *POINTER_PEN_INFO)。
 	// penMask 是结构体里的出参，不是入参；多传一个参数会让系统把 4 字节的 mask 地址当结构体写，直接写穿栈。
@@ -968,7 +975,7 @@ func (w *Window) mouseMessageAllowed(message uintptr) bool {
 	if w.pointerDown {
 		return false
 	}
-	if message == wmLButtonDown && w.strokeOn {
+	if message == wmLButtonDown && (w.mouseDown || w.strokeOn) {
 		return false
 	}
 	if message == wmLButtonUp && !w.strokeOn {
@@ -1015,6 +1022,7 @@ func (w *Window) handleMouse(message, lParam uintptr) {
 	case wmLButtonDown:
 		pSetCapture.Call(w.hwnd)
 		w.dragging = true
+		w.mouseDown = true
 		w.app.PointerDown(core.Pt{X: x, Y: y}, pressure, penInput)
 		w.refresh()
 	case wmMouseMove:
@@ -1025,6 +1033,7 @@ func (w *Window) handleMouse(message, lParam uintptr) {
 		w.dragging = false
 		w.strokeOn = false
 		w.penStrokeActive = false
+		w.mouseDown = false
 		pReleaseCapture.Call()
 		w.refresh()
 	case wmRButtonDown:
