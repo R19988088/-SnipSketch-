@@ -58,6 +58,11 @@ type App struct {
 	Color   core.Color
 	Width   float64
 	Opacity float64
+	// BaseFillOpacity 是方形底色工具当前透明度（0..1）；拖工具条右侧数值改它。
+	// 方形底色是独立 BasePatch 层：白色实心矩形局部遮挡底图，位于笔触与网点之下。
+	BaseFillOpacity float64
+	BasePatch       *core.Image
+	basePrevTool    core.Tool
 	// BrushTip 是基础画笔的笔头形状：0 圆形（默认）/ 1 三角。
 	BrushTip int
 	// ToolbarOnSeparateWindow 为 true 时工具条由独立窗口显示，
@@ -181,6 +186,7 @@ type App struct {
 
 	preDrag   *core.Image // 拖动标注前标注层的副本
 	preTone   *core.Image // 同上，网点层的副本（移动工具要连网点一起搬）
+	preBase   *core.Image // 同上，方形底色层的副本（移动工具要连底色一起搬）
 	dragBox   core.Rect
 	magBox    core.Rect
 	cursorBox core.Rect
@@ -217,6 +223,7 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 		Color:           core.Palette[0],
 		Width:           defaultWidth(),
 		Opacity:         defaultOpacity(),
+		BaseFillOpacity: defaultBaseOpacity(),
 		ToneScale:       defaultToneScale(),
 		ToneDiameter:    defaultToneDiameter(),
 		LiqHardness:     0, // picSSS 的液化硬度固定 0
@@ -275,6 +282,8 @@ func (a *App) View() ui.ViewState {
 		Color:           a.Color,
 		Width:           a.Width,
 		Opacity:         a.Opacity,
+		BaseFillActive:  a.Tool == core.ToolBase,
+		BaseFillOpacity: a.BaseFillOpacity,
 		BrushTip:        a.BrushTip,
 		ScreenW:         float64(a.Screen.W),
 		ScreenH:         float64(a.Screen.H),
@@ -643,6 +652,7 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 			a.curItem = nil
 			a.preDrag = nil
 			a.preTone = nil
+			a.preBase = nil
 			a.dragBox = core.Rect{}
 			return
 		}
@@ -654,6 +664,10 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 			canvasInvalidate := core.ItemBounds(a.curItem, a.TextR).Add(a.Sel.X, a.Sel.Y, 0, 0)
 			a.Invalidate(canvasInvalidate)
 			a.Redo = nil
+		} else if a.curItem.Tool == core.ToolBase && a.preBase != nil && !a.dragBox.Empty() && a.BasePatch != nil {
+			// 方块拖得太小：把试画的底色块擦回原样。
+			a.BasePatch.CopyRectFrom(a.preBase, a.dragBox)
+			a.Invalidate(a.dragBox.Add(a.Sel.X, a.Sel.Y, 0, 0))
 		} else if a.preDrag != nil && !a.dragBox.Empty() {
 			// 拖得太小，把试画的痕迹擦掉
 			a.Layer.CopyRectFrom(a.preDrag, a.dragBox)
@@ -665,6 +679,7 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 		a.curItem = nil
 		a.preDrag = nil
 		a.preTone = nil
+		a.preBase = nil
 		a.dragBox = core.Rect{}
 	}
 }
@@ -692,6 +707,7 @@ func (a *App) resetLayer() {
 	a.Sel = a.Sel.Intersect(core.Rect{0, 0, a.Screen.W, a.Screen.H})
 	a.Layer = core.NewImage(a.Sel.W, a.Sel.H)
 	a.Tone = core.NewImage(a.Sel.W, a.Sel.H)
+	a.BasePatch = core.NewImage(a.Sel.W, a.Sel.H)
 	a.mask = core.NewMask(a.Sel.W, a.Sel.H)
 	a.Src = a.Screen.SubImage(a.Sel)
 	a.Items = nil
@@ -707,8 +723,12 @@ func (a *App) rebuild() {
 	if a.Tone == nil || a.Tone.W != a.Sel.W || a.Tone.H != a.Sel.H {
 		a.Tone = core.NewImage(a.Sel.W, a.Sel.H)
 	}
+	if a.BasePatch == nil || a.BasePatch.W != a.Sel.W || a.BasePatch.H != a.Sel.H {
+		a.BasePatch = core.NewImage(a.Sel.W, a.Sel.H)
+	}
 	a.Layer.Clear()
 	a.Tone.Clear()
+	a.BasePatch.Clear()
 	a.layerEmpty = len(a.Items) == 0
 	if a.Src == nil || a.Src.W != a.Sel.W || a.Src.H != a.Sel.H {
 		a.Src = a.Screen.SubImage(a.Sel)
@@ -727,6 +747,20 @@ func (a *App) replayItems(clip core.Rect) {
 			continue
 		}
 		if !clip.Empty() && core.ItemBounds(it, a.TextR).Intersect(clip).Empty() {
+			continue
+		}
+		if it.Tool == core.ToolBase {
+			// 局部重放（改网屏参数等）只负责标注层，底色层本来就没错，不能
+			// 在已有 BasePatch 上再叠一遍——半透明白块叠两次会变浓。
+			if !clip.Empty() {
+				continue
+			}
+			// 方形底色单独进 BasePatch，不能混进标注层：它要压在笔触下面、
+			// 且不参与液化。液化只克隆 Layer，BasePatch 自然推不动。
+			it.Opacity = a.BaseFillOpacity
+			if a.BasePatch != nil {
+				core.RenderItem(it, a.BasePatch, a.Src, a.TextR)
+			}
 			continue
 		}
 		core.RenderItem(it, a.Layer, a.Src, a.TextR)
@@ -1285,7 +1319,7 @@ func (a *App) previewToneLiquify() core.Rect {
 func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 	done := enterPhase("beginAnnotation")
 	defer done()
-	if a.Tool != core.ToolSelect {
+	if a.Tool != core.ToolSelect && a.Tool != core.ToolBase {
 		a.layerEmpty = false
 	}
 	loc := a.toLocal(p)
@@ -1295,6 +1329,9 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		a.preDrag = a.Layer.Clone()
 		if a.Tone != nil {
 			a.preTone = a.Tone.Clone()
+		}
+		if a.BasePatch != nil {
+			a.preBase = a.BasePatch.Clone()
 		}
 		a.dragBox = core.Rect{}
 	case core.ToolNumber:
@@ -1478,6 +1515,22 @@ func (a *App) beginAnnotation(p core.Pt, pressure float64, isPen bool) {
 		}
 		a.Invalidate(box.Add(a.Sel.X, a.Sel.Y, 0, 0))
 		a.dragBox = box
+	case core.ToolBase:
+		// 方形底色：一笔独立的白色实心矩形，画在 BasePatch 上。
+		// 颜色固定白，透明度取工具条右侧那格；不碰画笔颜色。
+		a.curItem = &core.Item{
+			Tool:    core.ToolBase,
+			Start:   loc,
+			End:     loc,
+			Color:   core.Color{R: 255, G: 255, B: 255, A: 255},
+			Width:   0,
+			Opacity: a.BaseFillOpacity,
+		}
+		a.preBase = nil
+		if a.BasePatch != nil {
+			a.preBase = a.BasePatch.Clone()
+		}
+		a.dragBox = core.Rect{}
 	case core.ToolHighlight, core.ToolMosaic, core.ToolRect, core.ToolEllipse, core.ToolArrow:
 		a.curItem = &core.Item{
 			Tool:  a.Tool,
@@ -1835,6 +1888,19 @@ func (a *App) updateDragItem(p core.Pt) {
 	switch a.curItem.Tool {
 	case core.ToolEraser:
 		a.updateEraser(p, 1)
+	case core.ToolBase:
+		a.curItem.End = loc
+		// 只恢复上一帧方块覆盖的那块，再把当前矩形重画上去。
+		if a.preBase != nil && !a.dragBox.Empty() && a.BasePatch != nil {
+			a.BasePatch.CopyRectFrom(a.preBase, a.dragBox)
+			a.Invalidate(a.dragBox.Add(a.Sel.X, a.Sel.Y, 0, 0))
+		}
+		if a.BasePatch != nil {
+			core.RenderItem(a.curItem, a.BasePatch, a.Src, a.TextR)
+		}
+		nb := core.ItemBounds(a.curItem, a.TextR).Intersect(a.BasePatch.Bounds())
+		a.dragBox = nb
+		a.Invalidate(nb.Add(a.Sel.X, a.Sel.Y, 0, 0))
 	case core.ToolSelect:
 		a.curItem.End = loc
 		if a.preDrag != nil {
@@ -1845,6 +1911,10 @@ func (a *App) updateDragItem(p core.Pt) {
 			if a.preTone != nil && a.Tone != nil {
 				a.Tone.Clear()
 				a.Tone.CopyFrom(a.preTone, a.Tone.Bounds(), dx, dy)
+			}
+			if a.preBase != nil && a.BasePatch != nil {
+				a.BasePatch.Clear()
+				a.BasePatch.CopyFrom(a.preBase, a.BasePatch.Bounds(), dx, dy)
 			}
 		}
 		a.InvalidateAll()
@@ -1908,13 +1978,44 @@ func (a *App) validCurItem() bool {
 		return false
 	}
 	switch a.curItem.Tool {
-	case core.ToolRect, core.ToolEllipse, core.ToolArrow, core.ToolHighlight, core.ToolMosaic:
+	case core.ToolRect, core.ToolEllipse, core.ToolArrow, core.ToolHighlight, core.ToolMosaic, core.ToolBase:
 		r := normalizeRect(a.curItem.Start, a.curItem.End)
 		return r.W >= 3 && r.H >= 3
 	case core.ToolSelect, core.ToolEraser:
 		return false
 	}
 	return true
+}
+
+// setBaseFillOpacity 调“方形底色”的透明度：新方块按它画，已有方块也一起变，
+// 这样用户画完还能在工具条上拖着数值来回调。
+func (a *App) setBaseFillOpacity(op float64) {
+	a.BaseFillOpacity = clampF(op, 0, 1)
+	for i := range a.Items {
+		if a.Items[i].Tool == core.ToolBase {
+			a.Items[i].Opacity = a.BaseFillOpacity
+		}
+	}
+	a.renderBaseLayer()
+	a.Invalidate(a.Sel)
+}
+
+// renderBaseLayer 只重画方形底色层：白色实心块在标注层/网点层下面。
+func (a *App) renderBaseLayer() core.Rect {
+	if a.BasePatch == nil || !a.BasePatch.Valid() {
+		return core.Rect{}
+	}
+	a.BasePatch.Clear()
+	var box core.Rect
+	for i := range a.Items {
+		if a.Items[i].Tool != core.ToolBase {
+			continue
+		}
+		a.Items[i].Opacity = a.BaseFillOpacity
+		core.RenderItem(&a.Items[i], a.BasePatch, a.Src, a.TextR)
+		box = unionBox(box, core.ItemBounds(&a.Items[i], a.TextR))
+	}
+	return box
 }
 
 // ClearAnnotation 清空整个标注层（工具条上的垃圾桶）。
@@ -1927,6 +2028,9 @@ func (a *App) ClearAnnotation() {
 	}
 	if a.Tone != nil {
 		a.Tone = core.NewImage(a.Tone.W, a.Tone.H)
+	}
+	if a.BasePatch != nil {
+		a.BasePatch = core.NewImage(a.BasePatch.W, a.BasePatch.H)
 	}
 	a.layerEmpty = true
 	a.Invalidate(a.Sel)
@@ -1988,6 +2092,22 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 		return
 	case ui.HitColor:
 		a.Color = h.Color
+	case ui.HitBaseFill:
+		// 方形底色按钮切换的是“画白色方块”这个工具，不是一次性开关。
+		if a.Tool == core.ToolBase {
+			// 再点一次退出底色工具，回到进入前那支笔（避免退出后画不出东西）。
+			if a.basePrevTool != core.ToolBase {
+				a.Tool = a.basePrevTool
+			} else {
+				a.Tool = core.ToolPen
+			}
+		} else {
+			a.basePrevTool = a.Tool
+			a.Tool = core.ToolBase
+		}
+		a.saveSettings()
+		a.toolbarChanged()
+		return
 	case ui.HitUndo:
 		a.Undo()
 	case ui.HitRedo:
@@ -2131,6 +2251,8 @@ func scrubStartValue(key ui.ParamKey, st ui.ViewState) float64 {
 		return st.BucketTolerance * 100
 	case ui.ParamLiquifyDiameter:
 		return st.LiquifyDiameter
+	case ui.ParamBaseOpacity:
+		return st.BaseFillOpacity * 100
 	}
 	return 0
 }
@@ -2147,6 +2269,8 @@ func scrubStep(key ui.ParamKey) float64 {
 	case ui.ParamBucketTolerance, ui.ParamLiquifyDiameter:
 		return 1
 	case ui.ParamMixBlend, ui.ParamMixDilution, ui.ParamMixPersist:
+		return 1
+	case ui.ParamBaseOpacity:
 		return 1
 	}
 	return 1
@@ -2166,6 +2290,8 @@ func scrubClamp(key ui.ParamKey, v float64) float64 {
 	case ui.ParamLiquifyDiameter:
 		return math.Round(clampF(v, 1, 500))
 	case ui.ParamMixBlend, ui.ParamMixDilution, ui.ParamMixPersist:
+		return clampF(v, 0, 100)
+	case ui.ParamBaseOpacity:
 		return clampF(v, 0, 100)
 	}
 	return v
@@ -2200,6 +2326,8 @@ func (a *App) applyScrub(key ui.ParamKey, v float64) {
 		a.BucketTolerance = v / 100
 	case ui.ParamLiquifyDiameter:
 		a.LiquifyDiameter = math.Round(clampF(v, 1, 500))
+	case ui.ParamBaseOpacity:
+		a.setBaseFillOpacity(clampF(v/100, 0, 1))
 	default:
 		return
 	}
@@ -2251,6 +2379,20 @@ func (a *App) RedoLast() {
 // ---------- 键盘 ----------
 
 func (a *App) KeyTool(b byte) bool {
+	if b == 'U' || b == 'u' {
+		if a.Tool == core.ToolBase {
+			if a.basePrevTool != core.ToolBase {
+				a.Tool = a.basePrevTool
+			} else {
+				a.Tool = core.ToolPen
+			}
+		} else {
+			a.basePrevTool = a.Tool
+			a.Tool = core.ToolBase
+		}
+		a.toolbarChanged()
+		return true
+	}
 	for _, t := range core.ToolOrder {
 		if t.Shortcut() == b {
 			a.Tool = t
@@ -2304,6 +2446,12 @@ func (a *App) Export() *image.RGBA {
 	sPix := unsafe.Slice((*uint32)(unsafe.Pointer(&a.Screen.Pix[0])), a.Screen.W*a.Screen.H)
 	layer := a.Layer
 	useLayer := layer != nil && layer.W == w && layer.H == h
+	patch := a.BasePatch
+	usePatch := patch != nil && patch.Valid() && patch.W == w && patch.H == h
+	var pPix []uint32
+	if usePatch {
+		pPix = unsafe.Slice((*uint32)(unsafe.Pointer(&patch.Pix[0])), w*h)
+	}
 	var lPix []uint32
 	if useLayer {
 		lPix = unsafe.Slice((*uint32)(unsafe.Pointer(&layer.Pix[0])), w*h)
@@ -2316,22 +2464,48 @@ func (a *App) Export() *image.RGBA {
 		srow := sPix[base+x0 : base+x1]
 		if !useLayer {
 			for i, p := range srow {
+				if usePatch {
+					if pa := pPix[y*w+x0+i] >> 24; pa != 0 {
+						if pa == 255 {
+							p = 0xFFFFFFFF
+						} else {
+							inv := 255 - pa
+							rr := (255*pa + uint32(p>>16&0xFF)*inv) / 255
+							gg := (255*pa + uint32(p>>8&0xFF)*inv) / 255
+							bb := (255*pa + uint32(p&0xFF)*inv) / 255
+							p = 0xFF000000 | rr<<16 | gg<<8 | bb
+						}
+					}
+				}
 				drow[i] = rgba32(p)
 			}
 			continue
 		}
 		lrow := lPix[y*w+x0 : y*w+x1]
 		for i, sp := range lrow {
+			dp := srow[i]
+			if usePatch {
+				if pa := pPix[y*w+x0+i] >> 24; pa != 0 {
+					if pa == 255 {
+						dp = 0xFFFFFFFF
+					} else {
+						inv := 255 - pa
+						rr := (255*pa + uint32(dp>>16&0xFF)*inv) / 255
+						gg := (255*pa + uint32(dp>>8&0xFF)*inv) / 255
+						bb := (255*pa + uint32(dp&0xFF)*inv) / 255
+						dp = 0xFF000000 | rr<<16 | gg<<8 | bb
+					}
+				}
+			}
 			sa := sp >> 24
 			if sa == 0 {
-				drow[i] = rgba32(srow[i])
+				drow[i] = rgba32(dp)
 				continue
 			}
 			if sa == 255 {
 				drow[i] = rgba32(sp)
 				continue
 			}
-			dp := srow[i]
 			inv := 255 - sa
 			rr := (sp>>16&0xFF)*sa + (dp>>16&0xFF)*inv
 			gg := (sp>>8&0xFF)*sa + (dp>>8&0xFF)*inv
@@ -2720,10 +2894,19 @@ func (a *App) paintRect(r core.Rect) {
 	if !sr.Empty() {
 		if s := r.Intersect(sr); !s.Empty() {
 			a.Out.CopyFrom(a.Screen, s, s.X, s.Y)
-			if a.Mode == ModeEdit && a.Layer != nil && !a.layerEmpty {
-				d := enterPhase("composeLayer")
-				a.composeLayer(s, sr)
-				d()
+			if a.Mode == ModeEdit && a.Layer != nil {
+				if a.BasePatch != nil && a.BasePatch.Valid() {
+					// 方形底色层在选区原图之上、笔触/网点之下；透明的像素直接跳过，
+					// 所以只有用户手画的那些白方块会局部遮挡底图。
+					a.composeBasePatch(s, sr)
+				}
+				if !a.layerEmpty {
+					d := enterPhase("composeLayer")
+					a.composeLayer(s, sr)
+					d()
+				} else {
+					a.composeToneLayer(s, sr)
+				}
 			}
 		}
 		a.drawFrame(r, sr)
@@ -2741,6 +2924,47 @@ func (a *App) paintRect(r core.Rect) {
 		a.drawHUD(r)
 		a.drawMoveGuide(r)
 		a.drawCursor(r)
+	}
+}
+
+// composeBasePatch 把方形底色层压在底图之上、标注层和网点层之下。
+// 它只处理 BasePatch 里真正画过白方块的像素，因此是局部遮挡，不是整选区铺底。
+// 它不写入 Layer，也不进入液化快照，所以后续液化只推笔迹，不会推底色。
+func (a *App) composeBasePatch(s core.Rect, sel core.Rect) {
+	p := a.BasePatch
+	out := a.Out
+	if p == nil || !p.Valid() || out == nil {
+		return
+	}
+	ox := s.X - sel.X
+	oy := s.Y - sel.Y
+	for y := 0; y < s.H; y++ {
+		py := oy + y
+		if py < 0 || py >= p.H {
+			continue
+		}
+		dstRow := (s.Y+y)*out.W + s.X
+		for x := 0; x < s.W; x++ {
+			px := ox + x
+			if px < 0 || px >= p.W {
+				continue
+			}
+			sp := p.Pix[py*p.W+px]
+			alpha := sp >> 24
+			if alpha == 0 {
+				continue
+			}
+			if alpha == 255 {
+				out.Pix[dstRow+x] = 0xFFFFFFFF
+				continue
+			}
+			dp := out.Pix[dstRow+x]
+			inv := 255 - alpha
+			rr := (uint32(0xFF)*alpha + uint32(dp>>16&0xFF)*inv) / 255
+			gg := (uint32(0xFF)*alpha + uint32(dp>>8&0xFF)*inv) / 255
+			bb := (uint32(0xFF)*alpha + uint32(dp&0xFF)*inv) / 255
+			out.Pix[dstRow+x] = 0xFF000000 | rr<<16 | gg<<8 | bb
+		}
 	}
 }
 
@@ -2925,13 +3149,8 @@ func (a *App) drawSizeLabel(r core.Rect, sel core.Rect) {
 }
 
 func (a *App) drawHUD(r core.Rect) {
+	// 选框上方不再默认显示“拖拽选择…”的说明文字；这里只保留错误/状态提示。
 	msg := a.Message
-	if msg == "" && a.Mode == ModeSelect && !a.Dragging {
-		msg = "拖拽选择截图区域    ·    Esc 退出"
-		if a.PenSource != "" {
-			msg += "    ·    压感 " + a.PenSource
-		}
-	}
 	if msg == "" || a.TextR == nil {
 		return
 	}

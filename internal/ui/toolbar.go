@@ -31,6 +31,8 @@ const (
 	HitLiqMode
 	// HitBrushTip 是普通画笔笔头小格：Row 0 圆形 / 1 三角，点哪个切哪个。
 	HitBrushTip
+	// HitBaseFill 是方形底色工具按钮：点一下选中“画白色方块”，再点一下退出。
+	HitBaseFill
 )
 
 // 弹出面板的内容：直径、画笔不透明度、当前工具参数。
@@ -63,6 +65,8 @@ const (
 	ParamMixBlend
 	ParamMixDilution
 	ParamMixPersist
+	// ParamBaseOpacity 是方形底色层的透明度（0..100，显示为百分数）。
+	ParamBaseOpacity
 )
 
 // ParamRow 是参数面板的一行：标签、当前值、范围、显示格式、回写键。
@@ -134,6 +138,11 @@ type ViewState struct {
 	LiquifyDiameter float64
 	// LiquifyMode 是液化模式：0 推动 / 1 膨胀 / 2 收缩。
 	LiquifyMode int
+	// BaseFillActive 表示当前是否选中了方形底色工具；
+	// BaseFillOpacity 是这支工具画出的白方块透明度（0..1）。
+	// 底色是用户手画的白色矩形，只局部遮挡底图，不铺满选区。
+	BaseFillActive  bool
+	BaseFillOpacity float64
 }
 
 // Toolbar 是单行浮动工具条：工具 | 撤销/复重 | 完成 | 色板 | 直径/不透明度/参数。
@@ -159,6 +168,8 @@ type Toolbar struct {
 	popupRowH  int
 	popupPad   int
 	popupRowsN int
+	// basePill 是工具条尾部“方形底色 + 透明度”整块的胶囊背景。
+	basePill core.Rect
 }
 
 // toolsPerRow 限定一行工具数量，保证 1366 宽屏也能放下。
@@ -184,6 +195,7 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	t.popupRect = core.Rect{}
 	t.Popup = PopupNone
 	t.selPill = core.Rect{}
+	t.basePill = core.Rect{}
 	t.patterns = t.patterns[:0]
 
 	cx := float64(x) + pad
@@ -277,6 +289,22 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	}
 	cx -= gap
 
+	// 方形底色：在主工具条最右侧，独立成一个“白色方块工具 + 透明度数值”的胶囊。
+	// 点方块进入拖画模式，手动画出的白矩形在底图之上、笔触和网点之下。
+	cx += grp
+	baseNumW := 44 * s
+	baseW := btn + baseNumW
+	t.basePill = core.Rect{int(cx), int(cy), int(baseW), int(btn)}
+	t.Buttons = append(t.Buttons, Button{
+		Rect: core.Rect{int(cx), int(cy), int(btn), int(btn)},
+		Hit:  Hit{Kind: HitBaseFill},
+	})
+	t.Buttons = append(t.Buttons, Button{
+		Rect: core.Rect{int(cx + btn), int(cy), int(baseNumW), int(btn)},
+		Hit:  Hit{Kind: HitScrub, Key: ParamBaseOpacity},
+	})
+	cx += baseW
+
 	panelW := int(cx + pad - float64(x))
 	panelH := int(btn + pad*2)
 	t.Bounds = core.Rect{X: x, Y: y, W: panelW, H: panelH}
@@ -349,6 +377,8 @@ func scrubValueText(key ParamKey, st ViewState) string {
 		return "稀" + itoa(int(st.MixDilution*100+0.5))
 	case ParamMixPersist:
 		return "持" + itoa(int(st.MixPersist*100+0.5))
+	case ParamBaseOpacity:
+		return itoa(int(st.BaseFillOpacity*100 + 0.5))
 	}
 	return ""
 }
@@ -396,6 +426,11 @@ func (t *Toolbar) Draw(im *core.Image, st ViewState, hovered Hit, txt core.TextR
 	if !t.selPill.Empty() {
 		pill := core.FRect{float64(t.selPill.X), float64(t.selPill.Y), float64(t.selPill.W), float64(t.selPill.H)}
 		im.FillRoundRectF(pill, th.BtnRadius*s, th.SelFill)
+	}
+	if !t.basePill.Empty() {
+		pill := core.FRect{float64(t.basePill.X), float64(t.basePill.Y), float64(t.basePill.W), float64(t.basePill.H)}
+		im.FillRoundRectF(pill, th.BtnRadius*s, core.RGB(255, 255, 255))
+		im.StrokeRoundRectF(pill, th.BtnRadius*s, s, th.PanelStroke)
 	}
 
 	for _, b := range t.Buttons {
@@ -612,6 +647,20 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 				im.Draw(label, int(br.X+(br.W-float64(label.W))/2), int(br.Y+(br.H-float64(label.H))/2))
 			}
 		}
+
+	case HitBaseFill:
+		if hot {
+			im.FillCircle(br.X+br.W/2, br.Y+br.H/2, br.W/2, th.HoverFill)
+		}
+		side := br.W * 0.52
+		sq := core.FRect{br.X + (br.W-side)/2, br.Y + (br.H-side)/2, side, side}
+		// 方形底色固定是白色，不跟画笔颜色走；选中时用主色描边。
+		im.FillRectF(sq, core.RGB(255, 255, 255))
+		border := th.Icon
+		if st.BaseFillActive {
+			border = th.Accent
+		}
+		im.StrokeRoundRectF(sq, 2*s, 1.6*s, border)
 
 	case HitBrushTip:
 		active := st.BrushTip == b.Hit.Row

@@ -33,6 +33,8 @@ type userSettings struct {
 	MixPersist  *float64 `json:"mixPersist,omitempty"`
 	// BrushTip 是基础画笔的笔头形状：0 圆形（默认）/ 1 三角。
 	BrushTip *float64 `json:"brushTip,omitempty"`
+	// BaseOpacity 是方形底色层的透明度（0..1）。
+	BaseOpacity *float64 `json:"baseOpacity,omitempty"`
 }
 
 const (
@@ -221,6 +223,14 @@ func defaultMixParams() core.MixParams {
 	return p
 }
 
+// defaultBaseOpacity 恢复方形底色层的透明度，默认 0.8（和工具条上的 80 一致）。
+func defaultBaseOpacity() float64 {
+	if v := loadSettings().BaseOpacity; v != nil && *v >= 0 && *v <= 1 {
+		return *v
+	}
+	return 0.8
+}
+
 func (a *App) saveSettings() {
 	hard, strength := a.LiqHardness, a.LiqStrength
 	density, angle := a.ToneDensity, a.ToneAngle
@@ -230,6 +240,7 @@ func (a *App) saveSettings() {
 	liquifyDiameter := a.LiquifyDiameter
 	liquifyMode := float64(a.LiquifyMode)
 	brushTip := float64(a.BrushTip)
+	baseOpacity := a.BaseFillOpacity
 	var mixWidth, mixBlend, mixDil, mixPersist *float64
 	if a.mixTouched {
 		mixWidth = &a.MixWidth
@@ -252,6 +263,7 @@ func (a *App) saveSettings() {
 		MosaicBlock:     &mosaic,
 		TonePattern:     &pattern,
 		BrushTip:        &brushTip,
+		BaseOpacity:     &baseOpacity,
 		MixWidth:        mixWidth,
 		MixBlend:        mixBlend,
 		MixDilution:     mixDil,

@@ -82,9 +82,13 @@ type Window struct {
 	wtHiLogs     int
 	wtCtx        uintptr
 	wtMsg        uint32
+	wtInfo       wtContextInfo
+	wtDisabled   bool
 	wtPressure   float64
 	wtAt         time.Time
 	wtDown       bool
+	wtLastRaw    wtRawPacket
+	wtLastValid  bool
 	// wtNear 是 WinTab 的 proximity：笔悬停在板面上方就已经为真，
 	// 不依赖按下包或压力。用它认笔，不能用“等到有压力再说”。
 	wtNear bool
@@ -97,8 +101,11 @@ type Window struct {
 	// 有些 Wacom 在 Windows Ink 关闭时把笔发成 PT_MOUSE，只能靠 WinTab 的
 	// 按下包把它认回来；整笔都要沿用这个判定，不能只在按下那一帧认。
 	penStrokeActive bool
-	toast           string
-	toastUntil      time.Time
+	// penCur 是当前这一笔的笔识别/压力记录；抬笔后异步写入 exe 旁的 pen-input.log。
+	// 只在窗口线程读写，不加锁。
+	penCur     *penStrokeRecord
+	toast      string
+	toastUntil time.Time
 	// toastNext 是后台线程要回主线程显示的那句话；锁只保护这一个字段。
 	toastMu   sync.Mutex
 	toastNext string
@@ -214,11 +221,19 @@ func NewWindow() (*Window, error) {
 	activeWindow = w
 	tracef("stage hwnd ok")
 
-	// 指针消息：让鼠标也走 WM_POINTER，统一从 GetPointerPenInfo 拿压感。
-	if err := pEnableMouseInPointer.Find(); err == nil {
-		pEnableMouseInPointer.Call(1)
+	// 指针消息：默认只让笔走 WM_POINTER；鼠标走 WM_MOUSE 兜底。
+	// EnableMouseInPointer 会改变整个进程的鼠标指针路径，部分 Wacom 驱动在
+	// 鼠标模式下会被它卡住（点开截图后笔不能动）。需要旧行为时显式打开：
+	// SKETCHSHOT_MOUSE_IN_POINTER=1。笔本身的 WM_POINTER 不受影响。
+	mouseInPointer := false
+	if os.Getenv("SKETCHSHOT_MOUSE_IN_POINTER") == "1" {
+		if err := pEnableMouseInPointer.Find(); err == nil {
+			if r, _, _ := pEnableMouseInPointer.Call(1); r != 0 {
+				mouseInPointer = true
+			}
+		}
 	}
-	tracef("stage mouse-in-pointer ok")
+	tracef("stage mouse-in-pointer=%v", mouseInPointer)
 
 	w.makeBack()
 	tracef("stage makeBack ok")
@@ -227,10 +242,31 @@ func NewWindow() (*Window, error) {
 		w.app.Prepare(w.back)
 		tracef("stage prepare done")
 	}
+	// 用真实鼠标位置初始化光标，放大镜才不会停在左上角
+	var cur point
+	pGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
+	tracef("stage cursor done")
+	w.app.Cursor = core.Pt{X: float64(cur.X - int32(vx)), Y: float64(cur.Y - int32(vy))}
+
+	// 必须先显示并抢到前台/键盘焦点，再打开 WinTab 上下文。
+	// Wacom 实现只有在应用拥有键盘焦点时才把笔数据发给该上下文；
+	// 在未聚焦的窗口上 WTOpen，部分驱动会返回一个 PktData=0 的空上下文，
+	// 之后即使窗口聚焦也不会恢复，表现就是整笔 WT 0 包、没有压感。
+	tracef("stage show start")
+	pShowWindow.Call(hwnd, swShow)
+	tracef("stage show done")
+	activateOverlay(hwnd)
+	tracef("stage fg done")
+	fgOK, focusOK := overlayFocusState(hwnd)
+
 	tracef("stage wtOpen start")
 	// Windows Ink 之外再开一条 WinTab：驱动没开 Ink 时靠它拿真实笔压
-	if os.Getenv("SKETCHSHOT_NO_WINTAB") == "" {
-		if ctx, base := wtOpen(hwnd); ctx != 0 {
+	wtDisabled := os.Getenv("SKETCHSHOT_NO_WINTAB") != ""
+	w.wtDisabled = wtDisabled
+	if !wtDisabled {
+		ctx, base, info := wtOpen(hwnd)
+		w.wtInfo = info
+		if ctx != 0 {
 			w.wtCtx, w.wtMsg = ctx, base
 			if w.app != nil {
 				w.app.PenSource = "WT·待包"
@@ -238,24 +274,61 @@ func NewWindow() (*Window, error) {
 		}
 	}
 	tracef("stage wtOpen done ctx=%v", w.wtCtx != 0)
+	// 笔/压力日志：把这次窗口实际拿到的 WinTab 状态和设备名写进 exe 旁的
+	// pen-input.log 头，即使一笔没画也先创建文件，方便直接找到。
+	penLog.noteEnv(penLogEnv{
+		wintabReady:       w.wtCtx != 0,
+		wintabDisabled:    wtDisabled,
+		ctx:               w.wtInfo,
+		devices:           wtDevices(),
+		mouseInPointer:    mouseInPointer,
+		captureFallback:   captureFallbackUsed,
+		wintabDLL:         wtDLLPath(),
+		overlayForeground: fgOK,
+		overlayFocus:      focusOK,
+	})
 
-	// 用真实鼠标位置初始化光标，放大镜才不会停在左上角
-	var cur point
-	pGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
-	tracef("stage cursor done")
-	w.app.Cursor = core.Pt{X: float64(cur.X - int32(vx)), Y: float64(cur.Y - int32(vy))}
-
-	tracef("stage show start")
-	pShowWindow.Call(hwnd, swShow)
-	tracef("stage show done")
-	pSetForegroundWindow.Call(hwnd)
-	tracef("stage fg done")
 	// 不再在创建阶段同步 UpdateWindow：窗口是全屏 topmost，DWM 会在这里等待窗口处理
 	// 合成消息，而消息循环还没开始跑，实测会死锁（窗口出来但完全无响应）。
 	// 第一次 WM_PAINT 交给 Run 的消息循环自然触发。
 	tracef("READY pen=%s wintab=%v", w.app.PenSource, w.wtCtx != 0)
 	// 把光标限制在虚拟桌面内，避免拖到屏幕外
 	return w, nil
+}
+
+// activateOverlay 强制把全屏覆盖层变成前台/焦点窗口。
+// 只调 SetForegroundWindow 在托盘进程里不一定成功：截图窗口跑在另一个线程，
+// 前台锁会让它只显示、不拿键盘焦点，表现就是 [ ] 调笔宽没反应、
+// 笔的 WM_POINTER 也可能被别的窗口吃掉。这里临时 attach 到前台线程再设置。
+func activateOverlay(hwnd uintptr) {
+	pBringWindowToTop.Call(hwnd)
+	pSetActiveWindow.Call(hwnd)
+
+	fg, _, _ := pGetForegroundWindow.Call()
+	curThread, _, _ := pGetCurrentThreadId.Call()
+	fgThread := uintptr(0)
+	if fg != 0 {
+		fgThread, _, _ = pGetWindowThreadProcessId.Call(fg, 0)
+	}
+	attached := false
+	if fgThread != 0 && fgThread != curThread {
+		if r, _, _ := pAttachThreadInput.Call(curThread, fgThread, 1); r != 0 {
+			attached = true
+		}
+	}
+	pSetForegroundWindow.Call(hwnd)
+	pSetActiveWindow.Call(hwnd)
+	pSetFocus.Call(hwnd)
+	pBringWindowToTop.Call(hwnd)
+	if attached {
+		pAttachThreadInput.Call(curThread, fgThread, 0)
+	}
+}
+
+func overlayFocusState(hwnd uintptr) (bool, bool) {
+	foreground, _, _ := pGetForegroundWindow.Call()
+	focus, _, _ := pGetFocus.Call()
+	return foreground == hwnd, focus == hwnd
 }
 
 func (w *Window) makeBack() {
@@ -440,6 +513,8 @@ func (w *Window) close() {
 	}
 	tracef("CLOSE")
 	w.closed = true
+	// 没等到抬笔就关窗时把当前这一笔收尾，别丢最后一段压力数据。
+	w.endPenStroke("窗口关闭，未收到抬笔")
 	// 同步关掉 WinTab 上下文：异步关的话驱动可能来不及释放，下一次启动 WTOpen 会失败
 	if w.wtCtx != 0 {
 		wtClose(w.wtCtx)
@@ -726,10 +801,16 @@ func (w *Window) notePenSample(pen pointerPenInfo, mask uint32, pressure float64
 func (w *Window) handleWintab(serial uintptr) {
 	done := traceEnter("handleWintab")
 	defer done()
+	if w.penCur != nil {
+		w.penCur.wtMsgCalls++
+	}
 	raw := wtReadPacket(w.wtCtx, serial)
 	if !raw.Valid {
 		// 读不到包只说明"这一帧没有新包"，不代表笔离开了。
 		// 旧实现把状态整个清掉，结果每个空包都会让下一次取压掉进兜底值。
+		if w.penCur != nil {
+			w.penCur.wtEmpty++
+		}
 		return
 	}
 	w.applyWintab(raw)
@@ -737,6 +818,8 @@ func (w *Window) handleWintab(serial uintptr) {
 
 // applyWintab 把一包原始数据写进压力状态。所有来源（消息、主动轮询）都走这里。
 func (w *Window) applyWintab(raw wtRawPacket) {
+	w.wtLastRaw = raw
+	w.wtLastValid = true
 	p := wtNormalize(raw.Pressure)
 	// Wacom 实测：w7 是笔尖接触位（悬停 0、按下 1）。
 	// 不能再用 raw.Buttons&1：实测 Buttons 字段里放的是时间戳（11151609），
@@ -749,6 +832,11 @@ func (w *Window) applyWintab(raw wtRawPacket) {
 	if traceOn && (w.wtRawLogs < 500 || (down && w.wtRawLogs < 900)) {
 		tracef("WTBUF #%d %v", w.wtRawLogs, raw.Words[:16])
 		w.wtRawLogs++
+	}
+	// 笔/压力日志：整笔内收到的包、原始压力范围和首末包都记下来。
+	// 这些计数比“WinTab=开”更能说明驱动到底有没有发包。
+	if w.penCur != nil {
+		w.penCur.noteWintab(raw, down, near)
 	}
 	// 每一包都更新接触状态：悬停包 down=0，必须把 wtDown 和 wtPressure 一起清掉。
 	// 旧逻辑在 strokeOn 时丢掉 0 压包、保留上一包压力，结果笔已经离开板面，
@@ -781,6 +869,9 @@ func (w *Window) pollWintab() bool {
 	raw := wtReadPacket(w.wtCtx, 0)
 	if !raw.Valid {
 		return false
+	}
+	if w.penCur != nil {
+		w.penCur.wtPolled++
 	}
 	w.applyWintab(raw)
 	return true
@@ -827,6 +918,7 @@ func (w *Window) resetPenPressureForMouse() {
 	w.wtPressure = 0
 	w.wtAt = time.Time{}
 	w.wtNear = false
+	w.wtLastValid = false
 	w.penStrokeActive = false
 	w.penContactAt = time.Time{}
 }
@@ -924,10 +1016,12 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	}
 	wtContact := w.wintabPenContact()
 	wtNear := w.wintabPenNear()
+	rescued := false
 	if !isPen && (wtContact || wtNear) && (message == wmPointerDown || (pointerContact && w.penStrokeActive)) {
 		// 少数 Wacom 驱动在 Ink 关闭时把笔报成 PT_MOUSE。笔悬停时 WinTab
 		// proximity 已经为真，按下这一帧直接认笔，不等到压力包才切成笔。
 		isPen = true
+		rescued = true
 	}
 	if message == wmPointerDown {
 		if isPen {
@@ -967,6 +1061,47 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 	// 判断输入类型以 PointerType 为准，pen 信息只用于取压。
 	w.notePenSample(pen, pen.PenMask, pressure)
 
+	// 笔识别与压力输入记录：按下时开一笔，移动/抬笔只往内存里追加采样；
+	// 抬笔后异步写入 exe 旁的 pen-input.log（只保留最近 20 笔）。
+	wtAgeMs := int64(-1)
+	if !w.wtAt.IsZero() {
+		wtAgeMs = time.Since(w.wtAt).Milliseconds()
+	}
+	// 日志只记“取压链路真正会接受”的当前 WT 状态：wtFresh 且不早于本次接触。
+	// 否则上一笔留下的 down/pressure 会被写成按下瞬间的状态，误导排查。
+	wtCurrent := w.penContactAt.IsZero() || !w.wtAt.Before(w.penContactAt)
+	wtDownNow := w.wtDown && w.wtFresh() && wtCurrent
+	wtPressureNow := 0.0
+	if wtDownNow {
+		wtPressureNow = w.wtPressure
+	}
+	if message == wmPointerDown {
+		hoverPen := rescued && wtNear
+		kind, via := penRecognition(pi.PointerType, penOK != 0, isPen, rescued, hoverPen)
+		w.beginPenStroke(penStrokeStart{
+			path:         "Pointer",
+			pointerID:    id,
+			pointerType:  pi.PointerType,
+			pointerFlags: pi.PointerFlags,
+			penInfoOK:    penOK != 0,
+			penMask:      pen.PenMask,
+			penRaw:       pen.Pressure,
+			penFlags:     pen.PenFlags,
+			kind:         kind,
+			via:          via,
+			pen:          isPen,
+			wtNear:       wtNear,
+			wtDown:       wtDownNow,
+			wtPressure:   wtPressureNow,
+			wtAgeMs:      wtAgeMs,
+			x:            x,
+			y:            y,
+		}, pressure, src)
+	} else {
+		w.notePenStroke(pressure, src, x, y)
+	}
+	w.notePointerPen(pen, penOK != 0, pi.PointerFlags)
+
 	switch message {
 	case wmPointerDown:
 		pSetCapture.Call(w.hwnd)
@@ -986,6 +1121,7 @@ func (w *Window) handlePointer(message, wParam uintptr) bool {
 			w.dragging = false
 			w.strokeOn = false
 			w.penStrokeActive = false
+			w.endPenStroke("")
 			pReleaseCapture.Call()
 		}
 		w.refresh()
@@ -1015,6 +1151,9 @@ func (w *Window) mouseMessageAllowed(message uintptr) bool {
 
 func (w *Window) handleMouse(message, lParam uintptr) {
 	if !w.mouseMessageAllowed(message) {
+		if w.penCur != nil {
+			w.penCur.mouseIgnored++
+		}
 		return
 	}
 	// 鼠标坐标一律取屏幕光标位置：WM_LBUTTONDOWN 转发自工具条/面板窗口时，
@@ -1025,13 +1164,15 @@ func (w *Window) handleMouse(message, lParam uintptr) {
 	x := float64(cp.X - int32(w.vx))
 	y := float64(cp.Y - int32(w.vy))
 	penInput := false
+	wtNear := false
 	if message == wmLButtonDown {
 		// 同 PointerDown：新接触先排空 WinTab 队列，避免把已排队的按下包漏在悬停包后面。
 		w.pollWintab()
 		// 鼠标兜底路径也要切断上一支笔的旧压力，避免切换设备后沿用旧笔压。
 		// 但笔自己的 pointer down 还在进行时，成对的鼠标消息不能反过来清掉笔压。
 		if !w.pointerDown && !w.strokeOn {
-			penInput = w.wintabPenContact() || w.wintabPenNear()
+			wtNear = w.wintabPenNear()
+			penInput = w.wintabPenContact() || wtNear
 			if penInput {
 				w.penContactAt = time.Now()
 			} else {
@@ -1049,6 +1190,35 @@ func (w *Window) handleMouse(message, lParam uintptr) {
 		pressure = firstDabPressure(penInput, wmPointerDown, pressure)
 	}
 	w.app.PenSource = src
+	// 笔识别与压力输入记录：鼠标兜底路径同样按“一笔”记录，抬笔后统一落盘。
+	wtAgeMs := int64(-1)
+	if !w.wtAt.IsZero() {
+		wtAgeMs = time.Since(w.wtAt).Milliseconds()
+	}
+	wtCurrent := w.penContactAt.IsZero() || !w.wtAt.Before(w.penContactAt)
+	wtDownNow := w.wtDown && w.wtFresh() && wtCurrent
+	wtPressureNow := 0.0
+	if wtDownNow {
+		wtPressureNow = w.wtPressure
+	}
+	switch message {
+	case wmLButtonDown:
+		kind, via := mousePenRecognition(penInput, wtNear)
+		w.beginPenStroke(penStrokeStart{
+			path:       "WM_MOUSE",
+			kind:       kind,
+			via:        via,
+			pen:        penInput,
+			wtNear:     wtNear,
+			wtDown:     wtDownNow,
+			wtPressure: wtPressureNow,
+			wtAgeMs:    wtAgeMs,
+			x:          x,
+			y:          y,
+		}, pressure, src)
+	case wmMouseMove, wmLButtonUp:
+		w.notePenStroke(pressure, src, x, y)
+	}
 	switch message {
 	case wmLButtonDown:
 		pSetCapture.Call(w.hwnd)
@@ -1065,6 +1235,7 @@ func (w *Window) handleMouse(message, lParam uintptr) {
 		w.strokeOn = false
 		w.penStrokeActive = false
 		w.mouseDown = false
+		w.endPenStroke("")
 		pReleaseCapture.Call()
 		w.refresh()
 	case wmRButtonDown:

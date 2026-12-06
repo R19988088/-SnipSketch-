@@ -27,8 +27,13 @@ func SystemDPI() float64 {
 	return 96
 }
 
+// captureFallbackUsed 记录本次抓屏是否因为 CAPTUREBLT 黑帧而回退到普通 BitBlt。
+// 远端/虚拟显示驱动上 CAPTUREBLT 有时会返回全黑，普通 BitBlt 仍能拿到桌面。
+var captureFallbackUsed bool
+
 // CaptureScreen 用 BitBlt 抓取整个虚拟桌面。CAPTUREBLT 让分层窗口（含贴图）也进画面。
 func CaptureScreen() (*core.Image, int, int, error) {
+	captureFallbackUsed = false
 	vx, vy, vw, vh := VirtualScreen()
 	if vw <= 0 || vh <= 0 {
 		return nil, 0, 0, fmt.Errorf("虚拟桌面尺寸为 0")
@@ -67,16 +72,64 @@ func CaptureScreen() (*core.Image, int, int, error) {
 	r1, _, err := pBitBlt.Call(memDC, 0, 0, uintptr(vw), uintptr(vh),
 		screenDC, uintptr(int32ToUintptr(vx)), uintptr(int32ToUintptr(vy)), srcCopy|captureBlt)
 	if r1 == 0 {
-		return nil, 0, 0, fmt.Errorf("BitBlt 失败: %v", err)
+		// 有些远端/虚拟显示驱动不接受 CAPTUREBLT，先退回普通 BitBlt 再判定失败。
+		r1, _, err = pBitBlt.Call(memDC, 0, 0, uintptr(vw), uintptr(vh),
+			screenDC, uintptr(int32ToUintptr(vx)), uintptr(int32ToUintptr(vy)), srcCopy)
+		if r1 == 0 {
+			return nil, 0, 0, fmt.Errorf("BitBlt 失败: %v", err)
+		}
+		captureFallbackUsed = true
 	}
 
-	im := core.NewImage(vw, vh)
-	n := vw * vh
+	im := imageFromBits(bits, vw, vh)
+	if imageMostlyBlack(im) {
+		// CAPTUREBLT 在部分 Wacom/远端显示链上会成功返回但内容全黑。
+		// 普通 BitBlt 不走分层窗口捕获，通常能拿到真实桌面。
+		r2, _, _ := pBitBlt.Call(memDC, 0, 0, uintptr(vw), uintptr(vh),
+			screenDC, uintptr(int32ToUintptr(vx)), uintptr(int32ToUintptr(vy)), srcCopy)
+		if r2 != 0 {
+			im = imageFromBits(bits, vw, vh)
+			captureFallbackUsed = true
+		}
+	}
+	return im, vx, vy, nil
+}
+
+func imageFromBits(bits unsafe.Pointer, w, h int) *core.Image {
+	im := core.NewImage(w, h)
+	n := w * h
+	if n <= 0 || bits == nil {
+		return im
+	}
 	src := unsafe.Slice((*uint32)(bits), n)
 	for i := 0; i < n; i++ {
 		im.Pix[i] = src[i] | 0xFF000000
 	}
-	return im, vx, vy, nil
+	return im
+}
+
+// imageMostlyBlack 抽样判断整张图是否几乎全黑；只用于决定要不要重试抓屏，
+// 不参与最终图像内容，暗色桌面最多多一次普通 BitBlt。
+func imageMostlyBlack(im *core.Image) bool {
+	if im == nil || len(im.Pix) == 0 {
+		return true
+	}
+	step := len(im.Pix) / 4096
+	if step < 1 {
+		step = 1
+	}
+	samples, black := 0, 0
+	for i := 0; i < len(im.Pix); i += step {
+		p := im.Pix[i]
+		r := (p >> 16) & 0xFF
+		g := (p >> 8) & 0xFF
+		b := p & 0xFF
+		if r < 12 && g < 12 && b < 12 {
+			black++
+		}
+		samples++
+	}
+	return samples > 0 && black*100 >= samples*95
 }
 
 func int32ToUintptr(v int) uintptr {

@@ -48,8 +48,17 @@ func TestToolbarInlineScrub(t *testing.T) {
 	pen.Width = 30
 	tb.Layout(200, 200, pen)
 	n := 0
+	var haveBase bool
+	var haveBaseButton bool
 	for _, b := range tb.Buttons {
+		if b.Hit.Kind == HitBaseFill {
+			haveBaseButton = true
+		}
 		if b.Hit.Kind == HitScrub {
+			if b.Hit.Key == ParamBaseOpacity {
+				haveBase = true
+				continue
+			}
 			n++
 			if b.Hit.Key != ParamWidth {
 				t.Fatalf("画笔内联参数 %v", b.Hit.Key)
@@ -58,6 +67,15 @@ func TestToolbarInlineScrub(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("画笔内联数值 %d 段，期望 1", n)
+	}
+	if !haveBase {
+		t.Fatal("缺少方形底色的透明度数值")
+	}
+	if !haveBaseButton {
+		t.Fatal("缺少方形底色按钮")
+	}
+	if v := scrubValueText(ParamBaseOpacity, ViewState{BaseFillOpacity: 0.8}); v != "80" {
+		t.Fatalf("底色透明度显示 %q，期望 80", v)
 	}
 	if v := scrubValueText(ParamWidth, pen); v != "30" {
 		t.Fatalf("画笔尺寸显示 %q，期望 30", v)

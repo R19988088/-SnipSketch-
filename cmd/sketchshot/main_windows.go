@@ -79,6 +79,7 @@ func main() {
 			out := fmt.Sprintf("WinTab=%v handle=%d device=%q packets=%d msg=0x%X\n",
 				ready, handle, winui.WinTabDevice(), w.WinTabPackets(), msgBase)
 			os.WriteFile(filepath.Join(os.TempDir(), "sketchshot-wtspy.txt"), []byte(out), 0o644)
+			winui.PenLogFlush()
 			return
 		case "--probe":
 			t0 := time.Now()
@@ -92,6 +93,7 @@ func main() {
 				w.WinTabReady(), w.WinTabHandle(), w.WinTabMsg(), winui.WinTabDevice(), elapsed.Milliseconds())
 			os.WriteFile("docs/probe.txt", []byte(msg), 0o644)
 			w.CloseNow()
+			winui.PenLogFlush()
 			return
 		case "--settings":
 			winui.OpenSettings()
@@ -104,6 +106,7 @@ func main() {
 			}
 			w.AutoClose(900)
 			w.Run()
+			winui.PenLogFlush()
 			fmt.Println("冒烟测试通过：窗口创建、抓屏、消息循环、渲染均正常")
 			return
 		}
@@ -115,6 +118,8 @@ func main() {
 		}
 		// 托盘退出时可能还有一次回车提交在后台写盘，等它写完再结束进程
 		winui.WaitPending()
+		// 笔/压力日志是异步重写的，退出前补一次同步落盘
+		winui.PenLogFlush()
 		return
 	}
 	w, err := winui.NewWindow()
@@ -123,4 +128,5 @@ func main() {
 		os.Exit(1)
 	}
 	w.Run()
+	winui.PenLogFlush()
 }

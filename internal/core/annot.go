@@ -29,6 +29,9 @@ const (
 	ToolBucket
 	ToolLiquify
 	ToolTone
+	// ToolBase 是方形底色：拖出一个实心白色矩形，局部遮挡底图。
+	// 它不进液化场，只画在独立的底色层上。
+	ToolBase
 	toolCount
 )
 
@@ -61,7 +64,7 @@ func (t Tool) BrushKind() BrushKind {
 
 func (t Tool) NeedsDrag() bool {
 	switch t {
-	case ToolRect, ToolEllipse, ToolArrow, ToolHighlight, ToolMosaic, ToolText:
+	case ToolRect, ToolEllipse, ToolArrow, ToolHighlight, ToolMosaic, ToolText, ToolBase:
 		return true
 	}
 	return false
@@ -109,6 +112,8 @@ func (t Tool) Name() string {
 		return "液化"
 	case ToolTone:
 		return "网点"
+	case ToolBase:
+		return "方形底色"
 	}
 	return "?"
 }
@@ -153,6 +158,8 @@ func (t Tool) Shortcut() byte {
 		return 'L'
 	case ToolTone:
 		return 'H'
+	case ToolBase:
+		return 'U'
 	}
 	return 0
 }
@@ -309,6 +316,25 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 			return
 		}
 		layer.StrokeRoundRectF(toFRect(r), 0, maxF(1, it.Width), it.Color)
+	case ToolBase:
+		// 方形底色是实心白块：用 Item 自己的 Opacity 直接决定 alpha，
+		// 不能用 Item.Alpha() 的“0 表示不透明”约定，否则透明度 0 会变成全白。
+		r := rectFrom(it.Start, it.End)
+		if r.W < 1 || r.H < 1 {
+			return
+		}
+		op := it.Opacity
+		if op < 0 {
+			op = 0
+		}
+		if op > 1 {
+			op = 1
+		}
+		a := uint8(float64(it.Color.A)*op + 0.5)
+		if a == 0 {
+			return
+		}
+		layer.FillRectF(toFRect(r), it.Color.WithAlpha(a))
 	case ToolEllipse:
 		r := rectFrom(it.Start, it.End)
 		if r.W < 1 || r.H < 1 {
@@ -355,7 +381,7 @@ func RenderItem(it *Item, layer *Image, src *Image, txt TextRenderer) {
 // ItemBounds 返回图元的包围盒（含线宽余量），用于局部重绘与脏区计算。
 func ItemBounds(it *Item, txt TextRenderer) Rect {
 	switch it.Tool {
-	case ToolRect, ToolEllipse, ToolHighlight, ToolMosaic:
+	case ToolRect, ToolEllipse, ToolHighlight, ToolMosaic, ToolBase:
 		return normalizeRect(it.Start, it.End).Expand(int(it.Width) + 4)
 	case ToolPen, ToolMix, ToolPencil, ToolAirbrush, ToolMarker, ToolWatercolor, ToolFineliner:
 		// 画笔没有 Box，必须按几何算。返回空矩形会让局部重放直接跳过这条笔，
@@ -724,7 +750,7 @@ func digitSegments(ch rune) [][4]float64 {
 // HitItem 判断点是否落在某条标注上（橡皮与选择用）。
 func HitItem(it *Item, p Pt, tolerance float64) bool {
 	switch it.Tool {
-	case ToolRect, ToolEllipse, ToolHighlight, ToolMosaic:
+	case ToolRect, ToolEllipse, ToolHighlight, ToolMosaic, ToolBase:
 		r := rectFrom(it.Start, it.End)
 		return p.X >= r.X-tolerance && p.Y >= r.Y-tolerance &&
 			p.X <= r.Right()+tolerance && p.Y <= r.Bottom()+tolerance
