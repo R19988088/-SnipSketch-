@@ -264,35 +264,51 @@ type wtContextInfo struct {
 	AxisOK    bool
 }
 
-// logContext 对应 wintab.h 的 LOGCONTEXT（144 字节）。
+// logContext 对应 wintab.h 的 LOGCONTEXTW（212 字节）。
+// 两个坑都必须避开：
+//  1. W 版的 lcName 是 WCHAR[40]，占 80 字节，不是 40 字节；
+//  2. lcPktRate 在 lcDevice 和 lcPktData 之间，不能省。
+//
+// 之前这里按 A 版（40 字节名、无 lcPktRate）写成 144 字节，却调用 WTOpenW，
+// 结果驱动在 W 布局的偏移 104 读 lcPktData 时，读到的其实是
+// OutExtY/后面的零 —— 请求包为空，原版 Wacom 驱动便一个包都不发。
+// OTD 的 Wintab shim 在 PktData=0 时会回退到默认包，所以本机看似正常，
+// 这正是远端 PktData=0x0、整笔 0 包而本机有压感的区别。
 type logContext struct {
-	Name        [40]byte
-	Options     uint32
-	Status      uint32
-	Locks       uint32
-	MsgBase     uint32
-	Device      uint32
-	PktData     uint32
-	PktMode     uint32
-	MoveMask    uint32
-	BtnDnMask   uint32
-	BtnUpMask   uint32
-	InOrgX      int32
-	InOrgY      int32
-	InExtX      int32
-	InExtY      int32
-	OutOrgX     int32
-	OutOrgY     int32
-	OutExtX     int32
-	OutExtY     int32
-	Sensitivity int32
-	SysMode     uint32
-	SysOrgX     int32
-	SysOrgY     int32
-	SysExtX     int32
-	SysExtY     int32
-	SysSensX    int32
-	SysSensY    int32
+	Name         [40]uint16
+	Options      uint32
+	Status       uint32
+	Locks        uint32
+	MsgBase      uint32
+	Device       uint32
+	PktRate      uint32
+	PktData      uint32
+	PktMode      uint32
+	MoveMask     uint32
+	BtnDnMask    uint32
+	BtnUpMask    uint32
+	InOrgX       int32
+	InOrgY       int32
+	InOrgZ       int32
+	InExtX       int32
+	InExtY       int32
+	InExtZ       int32
+	OutOrgX      int32
+	OutOrgY      int32
+	OutOrgZ      int32
+	OutExtX      int32
+	OutExtY      int32
+	OutExtZ      int32
+	SensitivityX int32
+	SensitivityY int32
+	SensitivityZ int32
+	SysMode      uint32
+	SysOrgX      int32
+	SysOrgY      int32
+	SysExtX      int32
+	SysExtY      int32
+	SysSensX     int32
+	SysSensY     int32
 }
 
 // wtPacket 的字段顺序必须与 wtPacketData 的位顺序一致：
@@ -402,7 +418,12 @@ func wtOpen(hwnd uintptr) (uintptr, uint32, wtContextInfo) {
 				lc.MoveMask = packetMask
 				lc.BtnDnMask = 0
 				lc.BtnUpMask = 0
-				copy(lc.Name[:], "SketchShot WinTab")
+				for i, r := range []rune("SketchShot WinTab") {
+					if i >= len(lc.Name) {
+						break
+					}
+					lc.Name[i] = uint16(r)
+				}
 				ctx, _, _ := pWTOpen.Call(hwnd, uintptr(unsafe.Pointer(&lc)), 1)
 				if ctx == 0 {
 					if attempt < 1 {
