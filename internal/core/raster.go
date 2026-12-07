@@ -1,5 +1,7 @@
 package core
 
+import "sort"
+
 // 本文件是与平台无关的软件光栅器：所有标注、工具条、序号徽章都在这里画出，
 // 不依赖 GDI/GDI+，以便核心逻辑可以跨平台复用并做单元测试。
 
@@ -231,6 +233,126 @@ func (im *Image) FillPolygon(pts []Pt, c Color) {
 			}
 			if hits > 0 {
 				im.blendCoverageAt(x, y, c, float64(hits)/float64(n*n))
+			}
+		}
+	}
+}
+
+// FillContours 用非零环绕规则填充多轮廓路径，支持字体图标里的内孔。
+// 水平方向按区间做解析覆盖率，垂直方向 4 重采样抗锯齿。
+func (im *Image) FillContours(contours [][]Pt, c Color) {
+	if len(contours) == 0 || c.A == 0 {
+		return
+	}
+	minX, minY := 0.0, 0.0
+	maxX, maxY := 0.0, 0.0
+	first := true
+	for _, ct := range contours {
+		for _, p := range ct {
+			if first {
+				minX, minY, maxX, maxY = p.X, p.Y, p.X, p.Y
+				first = false
+				continue
+			}
+			minX = minF(minX, p.X)
+			minY = minF(minY, p.Y)
+			maxX = maxF(maxX, p.X)
+			maxY = maxF(maxY, p.Y)
+		}
+	}
+	if first {
+		return
+	}
+
+	clip := im.ClipRect()
+	x0 := maxInt(clip.X, int(floor(minX-1)))
+	y0 := maxInt(clip.Y, int(floor(minY-1)))
+	x1 := mini(clip.Right(), int(ceil(maxX+1)))
+	y1 := mini(clip.Bottom(), int(ceil(maxY+1)))
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+
+	type edge struct {
+		x0, y0, x1, y1 float64
+		dir            int
+	}
+	edges := make([]edge, 0, 256)
+	for _, ct := range contours {
+		if len(ct) < 2 {
+			continue
+		}
+		prev := ct[len(ct)-1]
+		for _, p := range ct {
+			if prev.Y != p.Y {
+				dir := 1
+				if p.Y < prev.Y {
+					dir = -1
+				}
+				edges = append(edges, edge{prev.X, prev.Y, p.X, p.Y, dir})
+			}
+			prev = p
+		}
+	}
+	if len(edges) == 0 {
+		return
+	}
+
+	type crossing struct {
+		x float64
+		d int
+	}
+	crossings := make([]crossing, 0, len(edges))
+	cov := make([]float64, x1-x0)
+	const subRows = 4
+	for y := y0; y < y1; y++ {
+		clear(cov)
+		for sy := 0; sy < subRows; sy++ {
+			yy := float64(y) + (float64(sy)+0.5)/subRows
+			crossings = crossings[:0]
+			for _, e := range edges {
+				if (e.y0 > yy) != (e.y1 > yy) {
+					t := (yy - e.y0) / (e.y1 - e.y0)
+					crossings = append(crossings, crossing{e.x0 + t*(e.x1-e.x0), e.dir})
+				}
+			}
+			if len(crossings) == 0 {
+				continue
+			}
+			sort.Slice(crossings, func(i, j int) bool { return crossings[i].x < crossings[j].x })
+			wind := 0
+			for i := 0; i < len(crossings); {
+				xa := crossings[i].x
+				for i < len(crossings) && crossings[i].x == xa {
+					wind += crossings[i].d
+					i++
+				}
+				if wind == 0 || i >= len(crossings) {
+					continue
+				}
+				xb := crossings[i].x
+				if xb < float64(x0) {
+					xb = float64(x0)
+				}
+				if xa > float64(x1) {
+					xa = float64(x1)
+				}
+				if xb <= xa {
+					continue
+				}
+				px := int(floor(xa))
+				for ; px < x1 && float64(px) < xb; px++ {
+					lo := maxF(float64(px), xa)
+					hi := minF(float64(px+1), xb)
+					if hi > lo {
+						cov[px-x0] += hi - lo
+					}
+				}
+			}
+		}
+		for i, v := range cov {
+			if v > 0 {
+				im.blendCoverageAt(x0+i, y, c, v/subRows)
 			}
 		}
 	}

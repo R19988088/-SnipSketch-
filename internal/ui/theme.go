@@ -43,8 +43,8 @@ func PicSSSTheme() Theme {
 	return Theme{
 		PanelRadius: 18,
 		PanelPad:    10,
-		PanelFill:   core.RGBA(247, 247, 248, 247),
-		PanelStroke: core.RGBA(0, 0, 0, 16),
+		PanelFill:   core.RGBA(247, 247, 248, 255),
+		PanelStroke: core.RGBA(0, 0, 0, 51),
 		PanelShadow: 8, // 小投影：只扩散 8px
 		GlassTint:   core.RGBA(255, 255, 255, 0),
 		RowGap:      8,
@@ -53,7 +53,7 @@ func PicSSSTheme() Theme {
 		BtnSide:   40,
 		BtnRadius: 12,
 		BtnGap:    2,
-		IconSize:  20,
+		IconSize:  22,
 		HoverFill: core.RGBA(0, 0, 0, 14),
 		PressFill: core.RGBA(0, 0, 0, 26),
 		SelFill:   core.RGB(222, 222, 226),

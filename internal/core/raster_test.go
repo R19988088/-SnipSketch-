@@ -37,6 +37,24 @@ func TestFillCircleAA(t *testing.T) {
 	}
 }
 
+func TestFillContoursKeepsHoles(t *testing.T) {
+	im := NewImage(100, 100)
+	im.Fill(RGB(255, 255, 255))
+	outer := []Pt{{20, 20}, {80, 20}, {80, 80}, {20, 80}}
+	inner := []Pt{{40, 40}, {40, 60}, {60, 60}, {60, 40}}
+	im.FillContours([][]Pt{outer, inner}, RGB(0, 0, 0))
+
+	if c := im.At(30, 50); c.R > 20 {
+		t.Fatalf("外环应被填充: %+v", c)
+	}
+	if c := im.At(50, 50); c.R < 240 {
+		t.Fatalf("内孔不应被填充: %+v", c)
+	}
+	if c := im.At(10, 50); c.R < 240 {
+		t.Fatalf("轮廓外不应被填充: %+v", c)
+	}
+}
+
 func TestPressureCurveMonotonic(t *testing.T) {
 	last := -1.0
 	for i := 0; i <= 100; i++ {

@@ -62,7 +62,7 @@ type Window struct {
 	backBmp uintptr
 	oldBmp  uintptr
 
-	// tbWin 是工具条的独立顶层窗口，投影由系统画（CS_DROPSHADOW）。
+	// tbWin 是工具条的独立分层窗口，面板、描边和外侧投影都按像素 alpha 合成。
 	tbWin *toolbarWindow
 	// ppWin 是参数面板的独立窗口，底图用系统菜单色，同样由系统画投影。
 	ppWin *popupWindow
@@ -86,6 +86,7 @@ type Window struct {
 	wtDisabled   bool
 	wtPressure   float64
 	wtAt         time.Time
+	wtMsgAt      time.Time
 	wtDown       bool
 	wtLastRaw    wtRawPacket
 	wtLastValid  bool
@@ -94,6 +95,14 @@ type Window struct {
 	wtNear bool
 	// wtAt/wtDown/wtPressure 只反映 WinTab 的当前包；不参与跨帧保持。
 	strokeOn bool
+	// wtStrokeOn 表示当前这一笔是由 WinTab 包自身驱动坐标的（纯 Wintab 模式）。
+	// 这时不能再让 WM_MOUSE 副本落第二笔墨。
+	wtStrokeOn bool
+	// penCursorShown 记录是否为“方形底色/选区”强制显示过系统光标；
+	// 笔接触时 Windows 会把光标藏掉，单纯 SetCursor 有时不生效。
+	penCursorShown bool
+	wtLastX    float64
+	wtLastY    float64
 	// penContactAt 是当前接触开始的时间。WinTab 上一笔的最后一包可能还在
 	// 250ms 新鲜期内；只有采样时间不早于这次接触，才是这一笔的压力。
 	penContactAt time.Time
@@ -260,8 +269,9 @@ func NewWindow() (*Window, error) {
 	fgOK, focusOK := overlayFocusState(hwnd)
 
 	tracef("stage wtOpen start")
-	// Windows Ink 之外再开一条 WinTab：驱动没开 Ink 时靠它拿真实笔压
-	wtDisabled := os.Getenv("SKETCHSHOT_NO_WINTAB") != ""
+	// Windows Ink 之外再开一条 WinTab：驱动没开 Ink 时靠它拿真实笔压。
+	// SKETCHSHOT_INPUT=ink 时只测 Pointer，不打开 WinTab；=wintab 时只测 WinTab。
+	wtDisabled := os.Getenv("SKETCHSHOT_NO_WINTAB") != "" || !inputMode.Wintab
 	w.wtDisabled = wtDisabled
 	if !wtDisabled {
 		ctx, base, info := wtOpen(hwnd)
@@ -284,6 +294,10 @@ func NewWindow() (*Window, error) {
 		mouseInPointer:    mouseInPointer,
 		captureFallback:   captureFallbackUsed,
 		wintabDLL:         wtDLLPath(),
+		wintabSelection:   wintabSelection,
+		wintabConflict:    wintabConflict,
+		inputMode:         inputMode.Name,
+		inkEnabled:        inputMode.Ink,
 		overlayForeground: fgOK,
 		overlayFocus:      focusOK,
 	})
@@ -438,7 +452,7 @@ func (w *Window) syncToolbar() {
 	if w.app == nil || !w.app.ToolbarOnSeparateWindow {
 		return
 	}
-	box, panel, popup := w.app.ToolbarBox()
+	box, _, popup := w.app.ToolbarBox()
 	if !box.Empty() && w.tbWin == nil {
 		if tb, err := newToolbarWindow(w.hwnd); err == nil {
 			w.tbWin = tb
@@ -456,7 +470,7 @@ func (w *Window) syncToolbar() {
 		}
 	}
 	if w.tbWin != nil {
-		w.tbWin.set(box, panel, w.app.ProgramImage(), w.app.ProgVersion, w.dpi)
+		w.tbWin.set(box, w.app.ProgramImage(), w.app.ProgVersion)
 	}
 	if w.ppWin != nil {
 		w.ppWin.set(popup, w.app.PopupImage(), w.app.PopupVersion(), w.dpi)
@@ -724,7 +738,7 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		return 1
 
 	case wmSetCursor:
-		if w.app != nil && w.app.Mode == app.ModeSelect {
+		if w.app != nil && (w.app.Mode == app.ModeSelect || w.app.Tool == core.ToolBase) {
 			pSetCursor.Call(w.cursorCross())
 		} else {
 			pSetCursor.Call(w.cursorArrow())
@@ -734,6 +748,13 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	case wmTimer:
 		if wParam == 1 {
 			w.paintPending = false
+			// 官方 Wacom 在部分机器上不投 WT_PACKET，只把最新数据缓存到
+			// Wintab 队列里；纯 Wintab 模式没有鼠标/Pointer 事件可触发
+			// pollWintab，所以用刷新定时器做低频轮询兜底。
+			if inputMode.Name == "wintab" && w.wtCtx != 0 &&
+				(w.wtMsgAt.IsZero() || time.Since(w.wtMsgAt) > 150*time.Millisecond) {
+				w.pollWintab()
+			}
 			w.refresh()
 			return 0
 		}
@@ -743,6 +764,11 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmPointerDown, wmPointerUpdate, wmPointerUp:
+		// 纯 WinTab 测试/使用模式：不允许 Pointer 路径抢走接触，
+		// 否则 Wacom 开着 Windows Ink 时鼠标兜底永远拿不到这一笔。
+		if !inputMode.Ink {
+			return 0
+		}
 		if !w.handlePointer(message, wParam) {
 			break
 		}
@@ -801,6 +827,7 @@ func (w *Window) notePenSample(pen pointerPenInfo, mask uint32, pressure float64
 func (w *Window) handleWintab(serial uintptr) {
 	done := traceEnter("handleWintab")
 	defer done()
+	w.wtMsgAt = time.Now()
 	if w.penCur != nil {
 		w.penCur.wtMsgCalls++
 	}
@@ -821,13 +848,10 @@ func (w *Window) applyWintab(raw wtRawPacket) {
 	w.wtLastRaw = raw
 	w.wtLastValid = true
 	p := wtNormalize(raw.Pressure)
-	// Wacom 实测：w7 是笔尖接触位（悬停 0、按下 1）。
-	// 不能再用 raw.Buttons&1：实测 Buttons 字段里放的是时间戳（11151609），
-	// 取最低位等于每帧抛硬币，wtDown 会跟着乱跳。
-	down := raw.Words[7]&1 != 0
-	// w0 的第 0 位是 WinTab 的 proximity：笔悬停时为 1，离开板面为 0。
-	// 它比按下位和压力都早，笔还没接触就能认出来。
-	near := raw.Words[0]&1 != 0
+	// 两个后端的接触/proximity 位置不同（Wacom 私有大包是 w7/w0，
+	// OTD 紧凑包是 pkButtons/pkStatus），统一在 wtDecodePacket 里解好。
+	down := raw.Down
+	near := raw.Near
 	// 原始包采样：驱动到底发的是什么字段，只有看原始值才能定。
 	if traceOn && (w.wtRawLogs < 500 || (down && w.wtRawLogs < 900)) {
 		tracef("WTBUF #%d %v", w.wtRawLogs, raw.Words[:16])
@@ -849,9 +873,18 @@ func (w *Window) applyWintab(raw wtRawPacket) {
 	} else {
 		w.wtPressure = 0
 	}
+	// 方形底色/选区需要看得见光标：Wacom 纯 Wintab 不会更新系统指针位置，
+	// 这里每一包都把光标同步到笔尖坐标。
+	if x, y, ok := w.wintabPoint(raw); ok {
+		w.movePenCursor(x, y)
+	}
+	// 纯 Wintab 模式下，位置也从这一包的 X/Y 取，不再依赖 WM_MOUSE。
+	w.handleWintabStroke(raw, p, down, near)
 	// 前 20 个 WinTab 包记到 %TEMP%\sketchshot-wintab.log，用来确认驱动是否真的在发包
 	if w.wtLogs < 20 {
-		w.wtBuf = append(w.wtBuf, fmt.Sprintf("%.3f down=%v raw=%d/%d", p, down, raw.Buttons, raw.Pressure))
+		w.wtBuf = append(w.wtBuf, fmt.Sprintf("%.3f down=%v near=%v x=%d y=%d raw=%d/%d w0=%08X w5=%08X w6=%08X w7=%08X w9=%08X",
+			p, down, near, raw.X, raw.Y, raw.Buttons, raw.Pressure,
+			raw.Words[0], raw.Words[5], raw.Words[6], raw.Words[7], raw.Words[9]))
 		w.wtLogs++
 		if w.wtLogs == 20 {
 			body := strings.Join(w.wtBuf, "\n") + "\n"
@@ -1150,6 +1183,14 @@ func (w *Window) mouseMessageAllowed(message uintptr) bool {
 }
 
 func (w *Window) handleMouse(message, lParam uintptr) {
+	// 纯 Wintab 模式下坐标和压力都来自系统 Wintab 包，WM_MOUSE 只是驱动的
+	// 兼容副本；不能让它再起一笔，否则同一物理笔迹会画两次。
+	if inputMode.Name == "wintab" && (w.wtStrokeOn || w.wintabPenNear()) {
+		if w.penCur != nil {
+			w.penCur.mouseIgnored++
+		}
+		return
+	}
 	if !w.mouseMessageAllowed(message) {
 		if w.penCur != nil {
 			w.penCur.mouseIgnored++
@@ -1310,4 +1351,30 @@ func (w *Window) cursorCross() uintptr {
 func (w *Window) cursorArrow() uintptr {
 	c, _, _ := pLoadCursorW.Call(0, idcArrow)
 	return c
+}
+
+// forcePenCursor 在方形底色/选区拖动时把系统光标重新拉出来：
+// Wacom 笔接触板面时 Windows 会把指针隐藏，只 SetCursor 不一定会显示。
+func (w *Window) forcePenCursor() {
+	if !w.penCursorShown {
+		pShowCursor.Call(1)
+		w.penCursorShown = true
+	}
+	pSetCursor.Call(w.cursorCross())
+}
+
+// movePenCursor 把系统光标移到 Wintab 包对应的屏幕位置。纯 Wintab 模式下
+// Wacom 驱动不会像鼠标那样更新 Windows 指针位置，只换光标形状会看到光标
+// 固定在原处；所有工具都必须同时 SetCursorPos，方形底色/选区再额外保证
+// 光标可见并切成十字。
+func (w *Window) movePenCursor(x, y float64) {
+	if w.app == nil {
+		return
+	}
+	if w.app.Mode == app.ModeSelect || w.app.Tool == core.ToolBase {
+		w.forcePenCursor()
+	} else {
+		pSetCursor.Call(w.cursorArrow())
+	}
+	pSetCursorPos.Call(int32ToUintptr(w.vx+int(x)), int32ToUintptr(w.vy+int(y)))
 }

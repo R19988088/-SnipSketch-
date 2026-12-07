@@ -54,10 +54,13 @@ type App struct {
 
 	NumberN int
 
-	Tool    core.Tool
-	Color   core.Color
-	Width   float64
-	Opacity float64
+	Tool core.Tool
+	// lastBrush 记住最后一次选中的画笔（画笔/混合画笔/铅笔），
+	// 其他工具下按 B 直接切回它；画笔模式下按 B 则依次换下一支画笔。
+	lastBrush core.Tool
+	Color     core.Color
+	Width     float64
+	Opacity   float64
 	// BaseFillOpacity 是方形底色工具当前透明度（0..1）；拖工具条右侧数值改它。
 	// 方形底色是独立 BasePatch 层：白色实心矩形局部遮挡底图，位于笔触与网点之下。
 	BaseFillOpacity float64
@@ -151,9 +154,14 @@ type App struct {
 	TextR  core.TextRenderer
 	TextIn TextInput
 
-	Hover        ui.Hit
-	Toolbar      ui.Toolbar
-	ShowToolbar  bool
+	Hover       ui.Hit
+	Toolbar     ui.Toolbar
+	ShowToolbar bool
+	// 面板被手把拖动过之后记住绝对位置，后续切工具/改参数不再自动跳回选区旁。
+	tbManual     bool
+	tbX, tbY     int
+	tbDrag       bool
+	tbGrab       core.Pt
 	Cursor       core.Pt
 	PenActive    bool
 	LastPressure float64
@@ -220,6 +228,7 @@ func New(screen *core.Image, originX, originY int, dpi float64) *App {
 		DPI:             dpi,
 		Mode:            ModeSelect,
 		Tool:            core.ToolPen,
+		lastBrush:       core.ToolPen,
 		Color:           core.Palette[0],
 		Width:           defaultWidth(),
 		Opacity:         defaultOpacity(),
@@ -328,27 +337,75 @@ func (a *App) UpdateToolbar() {
 	h := a.Toolbar.Bounds.H
 	s := a.Scale()
 	gap := int(12 * s)
+	edge := a.Toolbar.ShadowPad(s)
 
 	x := a.Sel.X + (a.Sel.W-w)/2
-	x = clampInt(x, 8, a.Screen.W-w-8)
+	x = clampInt(x, edge, a.Screen.W-w-edge)
 	y := a.Sel.Bottom() + gap
 	// 选区一旦伸到屏幕下半段，优先放到选区上方。部分 DPI/多屏环境里
 	// Screen.H 和实际可见窗口高度不一致，单靠“y+h 超界”会把工具条算到屏幕外。
-	if a.Sel.Bottom() > a.Screen.H/2 || y+h > a.Screen.H-8 {
+	if a.Sel.Bottom() > a.Screen.H/2 || y+h > a.Screen.H-edge {
 		y = a.Sel.Y - h - gap
 	}
-	if y < 8 {
+	if y < edge {
 		y = a.Sel.Bottom() - h - gap
 	}
-	if y < 8 {
+	if y < edge {
 		y = a.Sel.Bottom() - h
 	}
+	// 手把拖过之后固定用用户放的位置，只做屏幕内钳制，不再跟着选区跑。
+	if a.tbManual {
+		x = clampInt(a.tbX, edge, a.Screen.W-w-edge)
+		y = clampInt(a.tbY, edge, a.Screen.H-h-edge)
+	}
+	y = clampInt(y, edge, a.Screen.H-h-edge)
+	a.tbX, a.tbY = x, y
 	a.Toolbar.Layout(x, y, a.View())
 	a.ShowToolbar = true
 	a.tbDirty = true
 	a.ppDirty = true
 	a.Invalidate(old)
 	a.Invalidate(a.progRect())
+}
+
+// beginToolbarDrag 记录指针相对面板左上角的抓取偏移，按在手把上开始拖。
+func (a *App) beginToolbarDrag(p core.Pt) {
+	b := a.Toolbar.Bounds
+	if b.Empty() {
+		return
+	}
+	a.tbGrab = core.Pt{X: p.X - float64(b.X), Y: p.Y - float64(b.Y)}
+	a.tbDrag = true
+}
+
+// moveToolbar 把手把拖到当前指针位置；整条面板（含展开的滑块面板）一起移动。
+func (a *App) moveToolbar(p core.Pt) {
+	b := a.Toolbar.Bounds
+	if b.Empty() {
+		return
+	}
+	x := int(p.X - a.tbGrab.X)
+	y := int(p.Y - a.tbGrab.Y)
+	edge := a.Toolbar.ShadowPad(a.Scale())
+	x = clampInt(x, edge, a.Screen.W-b.W-edge)
+	y = clampInt(y, edge, a.Screen.H-b.H-edge)
+	if x == b.X && y == b.Y {
+		return
+	}
+	old := a.progRect()
+	a.tbManual = true
+	a.tbX, a.tbY = x, y
+	a.Toolbar.Layout(x, y, a.View())
+	// 只是整块面板平移，面板内部的像素完全不变：复用已烤好的 Program，
+	// 只更新它在屏幕上的原点，拖手把时不用每帧重画投影和整条工具条。
+	box := a.programBox()
+	a.progX, a.progY = box.X, box.Y
+	if a.Program == nil {
+		a.tbDirty = true
+	}
+	a.ppDirty = true
+	a.Invalidate(old)
+	a.Invalidate(box)
 }
 
 // ---------- 指针输入 ----------
@@ -395,7 +452,12 @@ func (a *App) PointerDown(p core.Pt, pressure float64, isPen bool) {
 	}
 
 	if a.ShowToolbar && a.Toolbar.Inside(int(p.X), int(p.Y)) {
-		a.clickToolbar(a.Toolbar.At(int(p.X), int(p.Y)), p)
+		h := a.Toolbar.At(int(p.X), int(p.Y))
+		if h.Kind == ui.HitHandle {
+			a.beginToolbarDrag(p)
+			return
+		}
+		a.clickToolbar(h, p)
 		return
 	}
 
@@ -442,6 +504,12 @@ func (a *App) PointerMove(p core.Pt, pressure float64, isPen bool) {
 		a.LastPressure = pressure
 	}
 	a.Cursor = p
+
+	// 手把拖动优先于画笔：工具条跟着指针走，松手前不落笔。
+	if a.tbDrag {
+		a.moveToolbar(p)
+		return
+	}
 
 	// 工具条内联数值的水平拖动：每 4 逻辑像素走一步（picSSS 的 _ScrubbableNumber）
 	if a.scrubKey != 0 {
@@ -536,6 +604,10 @@ func (a *App) PointerUp(p core.Pt, pressure float64, isPen bool) {
 	defer done()
 	a.Cursor = p
 	a.invalidateCursor()
+	if a.tbDrag {
+		a.tbDrag = false
+		return
+	}
 	if a.scrubKey != 0 {
 		a.scrubKey = 0
 		a.saveSettings()
@@ -2065,6 +2137,9 @@ func (a *App) clickToolbar(h ui.Hit, p core.Pt) {
 		return
 	case ui.HitTool:
 		a.Tool = h.Tool
+		if isBrushTool(a.Tool) {
+			a.lastBrush = a.Tool
+		}
 		// 切到混合画笔时重读设置页里的混色默认值（设置页改完不用重启）。
 		if a.Tool == core.ToolMix {
 			a.reloadMixPrefs()
@@ -2378,29 +2453,60 @@ func (a *App) RedoLast() {
 
 // ---------- 键盘 ----------
 
-func (a *App) KeyTool(b byte) bool {
-	if b == 'U' || b == 'u' {
-		if a.Tool == core.ToolBase {
-			if a.basePrevTool != core.ToolBase {
-				a.Tool = a.basePrevTool
-			} else {
-				a.Tool = core.ToolPen
-			}
-		} else {
-			a.basePrevTool = a.Tool
-			a.Tool = core.ToolBase
-		}
-		a.toolbarChanged()
+// isBrushTool 判断是不是画笔类工具。工具条上可见的是画笔/混合画笔/铅笔，
+// 三个都算“画笔”，B 键在它们之间轮换。
+func isBrushTool(t core.Tool) bool {
+	switch t {
+	case core.ToolPen, core.ToolMix, core.ToolPencil,
+		core.ToolWatercolor, core.ToolFineliner, core.ToolMarker, core.ToolAirbrush:
 		return true
 	}
-	for _, t := range core.ToolOrder {
-		if t.Shortcut() == b {
-			a.Tool = t
-			a.UpdateToolbar()
-			return true
-		}
-	}
 	return false
+}
+
+// nextBrushTool 按工具条顺序换下一支画笔：画笔 → 混合画笔 → 铅笔 → 画笔。
+func nextBrushTool(t core.Tool) core.Tool {
+	switch t {
+	case core.ToolPen:
+		return core.ToolMix
+	case core.ToolMix:
+		return core.ToolPencil
+	case core.ToolPencil:
+		return core.ToolPen
+	}
+	return core.ToolPen
+}
+
+// KeyTool 只处理四个工具快捷键：B 画笔、E 橡皮、L 液化、P 网点。
+// 其余工具直接点工具条；不再响应 V/J/D/G/T/K/N/U 等键。
+func (a *App) KeyTool(b byte) bool {
+	switch b {
+	case 'B', 'b':
+		if isBrushTool(a.Tool) {
+			a.Tool = nextBrushTool(a.Tool)
+		} else {
+			a.Tool = a.lastBrush
+			if !isBrushTool(a.Tool) {
+				a.Tool = core.ToolPen
+			}
+		}
+		a.lastBrush = a.Tool
+		if a.Tool == core.ToolMix {
+			a.reloadMixPrefs()
+		}
+		a.UpdateToolbar()
+		return true
+	case 'E', 'e':
+		a.Tool = core.ToolEraser
+	case 'L', 'l':
+		a.Tool = core.ToolLiquify
+	case 'P', 'p':
+		a.Tool = core.ToolTone
+	default:
+		return false
+	}
+	a.UpdateToolbar()
+	return true
 }
 
 func (a *App) KeyWidth(delta float64) {
@@ -2747,7 +2853,9 @@ func (a *App) programBox() core.Rect {
 	if b.Empty() {
 		return core.Rect{}
 	}
-	return b
+	// 面板外侧留出投影的透明边距，独立窗口按像素 alpha 合成，阴影才不会被裁掉。
+	pad := a.Toolbar.ShadowPad(a.Scale())
+	return core.Rect{X: b.X - pad, Y: b.Y - pad, W: b.W + pad*2, H: b.H + pad*2}
 }
 
 // buildPopup 把展开面板的内容单独烤成一张透明底图，交给 popup 窗口叠在系统菜单色上。
@@ -2784,9 +2892,7 @@ func (a *App) buildProgram() {
 	// 按缓存原点布局，让按钮、色板、弹出面板都落在小图里
 	lx, ly := b.X-box.X, b.Y-box.Y
 	a.Toolbar.Layout(lx, ly, a.View())
-	a.Toolbar.SkipShadow = true
 	a.Toolbar.Draw(a.Program, a.View(), a.Hover, a.TextR)
-	a.Toolbar.SkipShadow = false
 	a.Toolbar.Layout(b.X, b.Y, a.View())
 	a.progX, a.progY = box.X, box.Y
 	a.ProgVersion++
@@ -2795,8 +2901,8 @@ func (a *App) buildProgram() {
 // ProgramImage 返回烤好的工具条位图（透明背景），供独立窗口上传。
 func (a *App) ProgramImage() *core.Image { return a.Program }
 
-// ToolbarBox 返回工具条整体包围盒与两块面板在屏幕上的矩形，
-// 供独立窗口摆位置、设圆角区域。没有选中区域时返回空。
+// ToolbarBox 返回工具条整体包围盒（含投影透明边距）、面板矩形与弹出面板矩形，
+// 供独立窗口摆位置、合成像素 alpha。没有选中区域时返回空。
 func (a *App) ToolbarBox() (box, panel, popup core.Rect) {
 	if !a.ShowToolbar || a.Toolbar.Bounds.Empty() {
 		return core.Rect{}, core.Rect{}, core.Rect{}

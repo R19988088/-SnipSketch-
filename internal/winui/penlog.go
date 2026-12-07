@@ -218,6 +218,10 @@ type penLogEnv struct {
 	mouseInPointer    bool
 	captureFallback   bool
 	wintabDLL         string
+	wintabSelection   string
+	wintabConflict    bool
+	inputMode         string
+	inkEnabled        bool
 	overlayForeground bool
 	overlayFocus      bool
 }
@@ -436,9 +440,22 @@ func renderPenLog(h penLogHeader, entries []string, dropped int) string {
 	if h.env.wintabDLL != "" {
 		fmt.Fprintf(&b, "WinTab DLL：%s\n", h.env.wintabDLL)
 	}
+	if h.env.inputMode != "" {
+		ink := "关"
+		if h.env.inkEnabled {
+			ink = "开"
+		}
+		fmt.Fprintf(&b, "输入模式：%s（WinTab=%v，Windows Ink=%s）\n", h.env.inputMode, !h.env.wintabDisabled, ink)
+	}
+	if h.env.wintabSelection != "" {
+		fmt.Fprintf(&b, "驱动选择：%s\n", h.env.wintabSelection)
+	}
+	if h.env.wintabConflict {
+		b.WriteString("驱动冲突：OTD 与 Wacom 服务同时在运行；请只保留一个驱动。\n")
+	}
 
 	if h.env.wintabDisabled {
-		b.WriteString("WinTab：已禁用（SKETCHSHOT_NO_WINTAB=1）\n")
+		b.WriteString("WinTab：已禁用（输入模式=ink 或 SKETCHSHOT_NO_WINTAB=1）\n")
 	} else if h.env.wintabReady {
 		c := h.env.ctx
 		pressureLabel := "无"
@@ -499,7 +516,7 @@ func renderPenLog(h penLogHeader, entries []string, dropped int) string {
 		fmt.Fprintf(&b, "已淘汰 %d 笔更早的记录。\n", dropped)
 	}
 	b.WriteString("识别=这一笔被当成什么；来源=每个采样实际使用的压力通道（WT / Ink / 鼠标 / 其它兜底）。\n")
-	b.WriteString("WinTab 首包 w0..w15：w0 低位=proximity，w7 低位=笔尖接触，w11=驱动原始压力（Wacom 私有包布局）。\n")
+	b.WriteString("WinTab 首包 w0..w15：w0 status，w3 buttons（最低位=笔尖接触），w4 X，w5 Y，w6 压力（紧凑包布局）。\n")
 	b.WriteString(strings.Repeat("-", 80))
 	b.WriteString("\n")
 	if len(entries) == 0 {
@@ -782,7 +799,7 @@ func (w *Window) beginPenStroke(st penStrokeStart, pressure float64, src string)
 	// 开笔前就被取走，本笔的 WT 计数会从 0 开始，日志看起来像“WinTab 没供压”。
 	// 这里把 250ms 内、确实是笔尖接触的最后一包补记进来，并标 wtSeed。
 	if st.wtDown && st.wtPressure > 0 && st.wtAgeMs >= 0 && st.wtAgeMs <= 250 &&
-		w.wtLastValid && w.wtLastRaw.Words[7]&1 != 0 {
+		w.wtLastValid && w.wtLastRaw.Down {
 		w.penCur.noteWintab(w.wtLastRaw, true, st.wtNear)
 		w.penCur.wtSeed = true
 	}

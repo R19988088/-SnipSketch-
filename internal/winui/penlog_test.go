@@ -149,7 +149,7 @@ func TestPenStrokeWintabDetail(t *testing.T) {
 		wintab: true, wtMsgCalls: 1,
 	}
 	rec.add(0.500, "WT")
-	raw := wtRawPacket{Valid: true, Pressure: 1200}
+	raw := wtRawPacket{Valid: true, Pressure: 1200, Down: true, Near: true}
 	raw.Words[0] = 3 // proximity + 其它位
 	raw.Words[7] = 1 // 笔尖接触
 	raw.Words[11] = 1200

@@ -86,6 +86,31 @@ func TestPenToolbarHasBrushTipSwitch(t *testing.T) {
 	}
 }
 
+// 面板不透明、描边是 20% 黑，左侧有手把命中区。
+func TestToolbarPanelStyleAndHandle(t *testing.T) {
+	th := PicSSSTheme()
+	if th.PanelFill.A != 255 {
+		t.Fatalf("面板底色 alpha=%d，期望不透明 255", th.PanelFill.A)
+	}
+	if th.PanelStroke != core.RGBA(0, 0, 0, 51) {
+		t.Fatalf("面板描边 %v，期望 20%% 黑", th.PanelStroke)
+	}
+	tb := Toolbar{Theme: th}
+	tb.Layout(0, 0, ViewState{DPI: 1})
+	if tb.handle.Empty() {
+		t.Fatal("缺少左侧拖动手把")
+	}
+	if !hasKind(tb, HitHandle) {
+		t.Fatal("手把没有命中区，拖不动")
+	}
+	if tb.handle.X >= tb.Bounds.X+tb.Bounds.W/2 {
+		t.Fatalf("手把不在左侧：handle=%v bounds=%v", tb.handle, tb.Bounds)
+	}
+	if tb.handle.W < 16 || tb.handle.H < 30 {
+		t.Fatalf("手把太小：%dx%d", tb.handle.W, tb.handle.H)
+	}
+}
+
 func hasParam(tb Toolbar, key ParamKey) bool {
 	for _, b := range tb.Buttons {
 		if b.Hit.Kind == HitScrub && b.Hit.Key == key {

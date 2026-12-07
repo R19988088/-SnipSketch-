@@ -118,6 +118,8 @@ func (t Tool) Name() string {
 	return "?"
 }
 
+// Shortcut 返回工具的键位元数据。实际键盘只响应 B/E/L/P 四个：
+// 画笔 B / 橡皮 E / 液化 L / 网点 P；椭圆是 O（不是 E），但不在工具条上。
 func (t Tool) Shortcut() byte {
 	switch t {
 	case ToolSelect:
@@ -125,15 +127,15 @@ func (t Tool) Shortcut() byte {
 	case ToolRect:
 		return 'R'
 	case ToolEllipse:
-		return 'E'
+		return 'O'
 	case ToolArrow:
 		return 'A'
 	case ToolPen:
-		return 'P'
+		return 'B'
 	case ToolMix:
 		return 'J'
 	case ToolPencil:
-		return 'B'
+		return 'D'
 	case ToolAirbrush:
 		return 'S'
 	case ToolMarker:
@@ -151,13 +153,13 @@ func (t Tool) Shortcut() byte {
 	case ToolNumber:
 		return 'N'
 	case ToolEraser:
-		return 'X'
+		return 'E'
 	case ToolBucket:
 		return 'G'
 	case ToolLiquify:
 		return 'L'
 	case ToolTone:
-		return 'H'
+		return 'P'
 	case ToolBase:
 		return 'U'
 	}

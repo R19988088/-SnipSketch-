@@ -1,6 +1,10 @@
 package ui
 
-import "sketchshot/internal/core"
+import (
+	"math"
+
+	"sketchshot/internal/core"
+)
 
 // HitKind 是工具条上一次点击/命中落在什么控件上。
 type HitKind int
@@ -33,6 +37,8 @@ const (
 	HitBrushTip
 	// HitBaseFill 是方形底色工具按钮：点一下选中“画白色方块”，再点一下退出。
 	HitBaseFill
+	// HitHandle 是面板左侧的拖动手把，按住可以把整条工具条拖到别处。
+	HitHandle
 )
 
 // 弹出面板的内容：直径、画笔不透明度、当前工具参数。
@@ -147,11 +153,9 @@ type ViewState struct {
 
 // Toolbar 是单行浮动工具条：工具 | 撤销/复重 | 完成 | 色板 | 直径/不透明度/参数。
 type Toolbar struct {
-	Bounds  core.Rect
-	Buttons []Button
-	Theme   Theme
-	// SkipShadow 为真时不画投影，由调用方复用缓存好的阴影层。
-	SkipShadow bool
+	Bounds     core.Rect
+	Buttons    []Button
+	Theme      Theme
 	widthRow   core.Rect
 	opacityRow core.Rect
 	patterns   []core.Rect
@@ -170,6 +174,8 @@ type Toolbar struct {
 	popupRowsN int
 	// basePill 是工具条尾部“方形底色 + 透明度”整块的胶囊背景。
 	basePill core.Rect
+	// handle 是左侧拖动手把的命中区域。
+	handle core.Rect
 }
 
 // toolsPerRow 限定一行工具数量，保证 1366 宽屏也能放下。
@@ -196,10 +202,20 @@ func (t *Toolbar) Layout(x, y int, st ViewState) {
 	t.Popup = PopupNone
 	t.selPill = core.Rect{}
 	t.basePill = core.Rect{}
+	t.handle = core.Rect{}
 	t.patterns = t.patterns[:0]
 
 	cx := float64(x) + pad
 	cy := float64(y) + pad
+
+	// 左侧手把：只占一条窄带，点住它拖整条面板；六个小点提示“可抓”。
+	handleW := 22 * s
+	t.handle = core.Rect{int(cx), int(cy), int(handleW), int(btn)}
+	t.Buttons = append(t.Buttons, Button{
+		Rect: t.handle,
+		Hit:  Hit{Kind: HitHandle},
+	})
+	cx += handleW
 
 	for i, tool := range core.ToolOrder {
 		var scrubs []scrubSpec
@@ -405,6 +421,71 @@ func (t *Toolbar) Measure(st ViewState) {
 	t.Bounds.X, t.Bounds.Y = 0, 0
 }
 
+// ShadowPad 返回面板外需要预留的透明留白（逻辑像素 × DPI）。
+// 投影本身只扩散 PanelShadow，额外 2px 给向下的偏移，避免底边被裁掉。
+func (t *Toolbar) ShadowPad(dpi float64) int {
+	if dpi <= 0 {
+		dpi = 1
+	}
+	return int(math.Ceil(t.Theme.PanelShadow*dpi + 2*dpi))
+}
+
+// drawShadow 在面板外侧画一圈柔和的小投影：按到圆角矩形边缘的距离做平方衰减，
+// 面板随后以不透明底色盖住内部，只留下外侧渐隐的黑边。
+func (t *Toolbar) drawShadow(im *core.Image, r core.FRect, s float64) {
+	if im == nil || !im.Valid() {
+		return
+	}
+	pad := t.Theme.PanelShadow * s
+	if pad <= 0 {
+		return
+	}
+	radius := t.Theme.PanelRadius * s
+	shadow := core.FRect{X: r.X, Y: r.Y + 1.5*s, W: r.W, H: r.H}
+	clip := im.ClipRect()
+	x0 := int(math.Floor(shadow.X - pad))
+	y0 := int(math.Floor(shadow.Y - pad))
+	x1 := int(math.Ceil(shadow.Right() + pad))
+	y1 := int(math.Ceil(shadow.Bottom() + pad))
+	if x0 < clip.X {
+		x0 = clip.X
+	}
+	if y0 < clip.Y {
+		y0 = clip.Y
+	}
+	if x1 > clip.Right() {
+		x1 = clip.Right()
+	}
+	if y1 > clip.Bottom() {
+		y1 = clip.Bottom()
+	}
+	const maxAlpha = 46.0
+	for y := y0; y < y1; y++ {
+		py := float64(y) + 0.5
+		for x := x0; x < x1; x++ {
+			px := float64(x) + 0.5
+			d := shadowRoundRectDist(px, py, shadow, radius)
+			if d <= 0 || d >= pad {
+				continue
+			}
+			f := 1 - d/pad
+			im.BlendCoverage(x, y, core.RGBA(0, 0, 0, 255), uint8(f*f*maxAlpha+0.5))
+		}
+	}
+}
+
+// shadowRoundRectDist 返回点到圆角矩形外侧的有符号距离（内部为负）。
+func shadowRoundRectDist(px, py float64, r core.FRect, radius float64) float64 {
+	cx := r.X + r.W/2
+	cy := r.Y + r.H/2
+	radius = maxF(0, math.Min(radius, math.Min(r.W, r.H)/2))
+	qx := math.Abs(px-cx) - (r.W/2 - radius)
+	qy := math.Abs(py-cy) - (r.H/2 - radius)
+	mx := maxF(qx, 0)
+	my := maxF(qy, 0)
+	return math.Sqrt(mx*mx+my*my) + math.Min(maxF(qx, qy), 0) - radius
+}
+
 // Draw 绘制整条工具条。hovered 为当前悬停控件（可为 HitNone）。
 func (t *Toolbar) Draw(im *core.Image, st ViewState, hovered Hit, txt core.TextRenderer) {
 	th := t.Theme
@@ -414,7 +495,8 @@ func (t *Toolbar) Draw(im *core.Image, st ViewState, hovered Hit, txt core.TextR
 	}
 	r := core.FRect{float64(t.Bounds.X), float64(t.Bounds.Y), float64(t.Bounds.W), float64(t.Bounds.H)}
 
-	// 投影不在这里画：Windows 端工具条是独立窗口，由系统 DWM 画小阴影
+	// 小投影画在面板外侧的透明留白里，再叠不透明面板；独立窗口按像素 alpha 显示。
+	t.drawShadow(im, r, s)
 	im.FillRoundRectF(r, th.PanelRadius*s, th.PanelFill)
 	// 玻璃高光：只在主题给了非零值时画（picSSS 浅色主题没有这层）
 	if th.GlassTint.A > 0 {
@@ -625,6 +707,14 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 		hovered.Color == b.Hit.Color && sameHitRect(hovered, b.Hit)
 
 	switch b.Hit.Kind {
+	case HitHandle:
+		if hot {
+			im.FillRoundRectF(br, th.BtnRadius*s, th.HoverFill)
+		}
+		// 右侧一条极淡分隔线，把手把和第一个工具分开。
+		im.FillRectF(core.FRect{br.Right() - s, br.Y + 8*s, s, br.H - 16*s}, core.RGBA(0, 0, 0, 18))
+		drawGrip(im, br.X+br.W/2-s/2, br.Y+br.H/2, s, hot)
+
 	case HitTool:
 		selected := st.Tool == b.Hit.Tool
 		if hot && !selected {
@@ -789,42 +879,19 @@ func (t *Toolbar) drawButton(im *core.Image, st ViewState, b Button, hovered Hit
 		if hot || t.Popup == PopupWidth {
 			im.FillRoundRectF(br, th.BtnRadius*s, th.SelFill)
 		}
-		c := th.Icon
-		// 直径：外圈 + 实心点
-		im.StrokeCircle(br.X+br.W/2, br.Y+br.H/2, 7*s, 1.6*s, c)
-		im.FillCircle(br.X+br.W/2, br.Y+br.H/2, 3.0*s, c)
+		drawGlyph(im, "line_weight_outlined", br.X+br.W/2, br.Y+br.H/2, th.IconSize*s, th.Icon)
 
 	case HitOpacity:
 		if hot || t.Popup == PopupOpacity {
 			im.FillRoundRectF(br, th.BtnRadius*s, th.SelFill)
 		}
-		c := th.Icon
-		// 不透明度：水滴
-		im.FillPolygon([]core.Pt{
-			{br.X + br.W/2, br.Y + 5*s},
-			{br.X + br.W/2 - 5.4*s, br.Y + 12.4*s},
-			{br.X + br.W/2 + 5.4*s, br.Y + 12.4*s},
-		}, core.RGBA(c.R, c.G, c.B, 170))
-		im.FillCircle(br.X+br.W/2, br.Y+15*s, 4.4*s, core.RGBA(c.R, c.G, c.B, 200))
+		drawGlyph(im, "opacity_outlined", br.X+br.W/2, br.Y+br.H/2, th.IconSize*s, th.Icon)
 
 	case HitToolParams:
 		if hot || t.Popup == PopupParams {
 			im.FillRoundRectF(br, th.BtnRadius*s, th.SelFill)
 		}
-		// 滑杆组：三条横线，各带一个圆点，表示"当前工具的参数"
-		c := th.Icon
-		for k := 0; k < 3; k++ {
-			yy := br.Y + (11+float64(k)*9)*s
-			im.FillRoundRectF(core.FRect{br.X + 8*s, yy - 1*s, br.W - 16*s, 2 * s}, 1*s, core.RGBA(c.R, c.G, c.B, 120))
-			x := br.X + 12*s
-			switch k {
-			case 1:
-				x = br.X + 24*s
-			case 2:
-				x = br.X + 17*s
-			}
-			im.FillCircle(x, yy, 3*s, c)
-		}
+		drawGlyph(im, "tune_outlined", br.X+br.W/2, br.Y+br.H/2, th.IconSize*s, th.Icon)
 	}
 }
 
@@ -859,6 +926,19 @@ func f2(v float64) string {
 		d = 0
 	}
 	return itoa(d/100) + "." + itoa(d/10%10) + itoa(d%10)
+}
+
+// drawGrip 画手把上的六个小圆点（两列三行），悬停时加深。
+func drawGrip(im *core.Image, cx, cy, s float64, hot bool) {
+	c := core.RGBA(52, 52, 58, 110)
+	if hot {
+		c = core.RGBA(52, 52, 58, 180)
+	}
+	for row := -1; row <= 1; row++ {
+		for col := -1; col <= 1; col += 2 {
+			im.FillCircle(cx+float64(col)*2.8*s, cy+float64(row)*4.2*s, 1.3*s, c)
+		}
+	}
 }
 
 // drawLiqModeIcon 画液化模式按钮：0 推动（四向箭头）/ 1 膨胀（向外）/ 2 收缩（向内）。
@@ -939,6 +1019,9 @@ func drawToneGlyph(im *core.Image, cx, cy, r float64, pattern int, c core.Color)
 		}
 	}
 }
+
+// HandleRect 返回左侧拖动手把的矩形（屏幕坐标）。
+func (t *Toolbar) HandleRect() core.Rect { return t.handle }
 
 // WidthRow 返回笔宽滑块的矩形，供拖动时换算取值。
 func (t *Toolbar) WidthRow() core.Rect { return t.widthRow }

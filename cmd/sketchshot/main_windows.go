@@ -24,9 +24,9 @@ const helpText = `速写截图 SketchShot 0.7 — 带压感的截图标注工具
   sketchshot --wt-spy   采集 6 秒 WinTab 包（包数写入 %TEMP%\sketchshot-wtspy.txt）
   sketchshot --help     显示帮助
 
-快捷键:
-  V 移动   X 橡皮   P 画笔   J 混合画笔   B 铅笔
-  G 填充   L 液化   H 网点   T 文字   K 马赛克   N 序号
+快捷键（只有这四个工具键）:
+  B 画笔：再按依次换混合画笔 / 铅笔 / 画笔；其他工具按 B 切回上次用的画笔
+  E 橡皮   L 液化   P 网点
   Ctrl+Z 撤销   Ctrl+Shift+Z / Ctrl+Y 重做
   [ ] 调整笔宽
   网点工具：左右拖动工具条里的“密”数值，已画的同图样网点会按原笔迹重放
@@ -76,8 +76,8 @@ func main() {
 			os.WriteFile(filepath.Join(os.TempDir(), "sketchshot-wtspy-start.txt"), []byte("start\n"), 0o644)
 			w.Run()
 			os.WriteFile(filepath.Join(os.TempDir(), "sketchshot-wtspy-end.txt"), []byte("end\n"), 0o644)
-			out := fmt.Sprintf("WinTab=%v handle=%d device=%q packets=%d msg=0x%X\n",
-				ready, handle, winui.WinTabDevice(), w.WinTabPackets(), msgBase)
+			out := fmt.Sprintf("WinTab=%v handle=%d device=%q packets=%d pressure=%.3f msg=0x%X dll=%q\n",
+				ready, handle, winui.WinTabDevice(), w.WinTabPackets(), w.WinTabPressure(), msgBase, winui.WinTabDLLPath())
 			os.WriteFile(filepath.Join(os.TempDir(), "sketchshot-wtspy.txt"), []byte(out), 0o644)
 			winui.PenLogFlush()
 			return
@@ -89,8 +89,8 @@ func main() {
 				fmt.Fprintln(os.Stderr, "启动失败:", err)
 				os.Exit(1)
 			}
-			msg := fmt.Sprintf("WinTab=%v handle=%d msg=0x%X device=%q startup=%dms\n",
-				w.WinTabReady(), w.WinTabHandle(), w.WinTabMsg(), winui.WinTabDevice(), elapsed.Milliseconds())
+			msg := fmt.Sprintf("WinTab=%v handle=%d msg=0x%X device=%q dll=%q selection=%q input=%q startup=%dms\n",
+				w.WinTabReady(), w.WinTabHandle(), w.WinTabMsg(), winui.WinTabDevice(), winui.WinTabDLLPath(), winui.WinTabSelection(), winui.InputModeName(), elapsed.Milliseconds())
 			os.WriteFile("docs/probe.txt", []byte(msg), 0o644)
 			w.CloseNow()
 			winui.PenLogFlush()

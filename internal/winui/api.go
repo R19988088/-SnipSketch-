@@ -26,6 +26,7 @@ var (
 	pPostQuitMessage               = user32.NewProc("PostQuitMessage")
 	pInvalidateRect                = user32.NewProc("InvalidateRect")
 	pGetDC                         = user32.NewProc("GetDC")
+	pUpdateLayeredWindow           = user32.NewProc("UpdateLayeredWindow")
 	pReleaseDC                     = user32.NewProc("ReleaseDC")
 	pGetSystemMetrics              = user32.NewProc("GetSystemMetrics")
 	pSetWindowPos                  = user32.NewProc("SetWindowPos")
@@ -69,6 +70,7 @@ var (
 	pIsWindowVisible               = user32.NewProc("IsWindowVisible")
 	pSetLastError                  = kernel32.NewProc("SetLastError")
 	pSetCursor                     = user32.NewProc("SetCursor")
+	pShowCursor                    = user32.NewProc("ShowCursor")
 	pLoadImageW                    = user32.NewProc("LoadImageW")
 	pMessageBoxW                   = user32.NewProc("MessageBoxW")
 	pGetKeyState                   = user32.NewProc("GetKeyState")
@@ -126,6 +128,23 @@ var (
 type point struct{ X, Y int32 }
 
 type rect struct{ Left, Top, Right, Bottom int32 }
+
+// size 对应 Win32 的 SIZE（UpdateLayeredWindow 的 psize）。
+type size struct{ CX, CY int32 }
+
+// blendFunction 对应 Win32 的 BLENDFUNCTION（4 个字节）。
+type blendFunction struct {
+	BlendOp             byte
+	BlendFlags          byte
+	SourceConstantAlpha byte
+	AlphaFormat         byte
+}
+
+const (
+	acSrcOver  = 0
+	acSrcAlpha = 1
+	ulwAlpha   = 2
+)
 
 type msg struct {
 	Hwnd    uintptr

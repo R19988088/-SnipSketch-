@@ -1,15 +1,20 @@
 package winui
 
-// WinTab 1.4 后端：只补压力与笔尖状态，坐标仍来自 Windows Ink / 鼠标。
-// 这样 Windows Ink 开或关都能画：开的时候 WM_POINTER 给坐标和基础压力，
-// 关的时候驱动自己移动光标（CXO_SYSTEM），WinTab 提供真实笔压。
+// WinTab 1.4 后端：位置和压力都从系统 Wintab32.dll 读取。
+// 不使用应用私有的 DLL 副本，也不直接读 OTD 的共享内存；官方 Wacom 与 OTD
+// 都由当前安装到 System32 的 Wintab32.dll 对全系统提供同一套标准 Wintab 数据。
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 	"unicode/utf16"
 	"unsafe"
+
+	"sketchshot/internal/core"
 )
 
 const (
@@ -47,14 +52,166 @@ const (
 // 压力位 PK_NORMAL_PRESSURE 已包含在这组里，笔压不受影响。
 const wtPacketData = pkStatus | pkTime | pkCursor | pkButtons | pkX | pkY | pkPressure
 
+// 系统 Wintab32.dll 是唯一入口。官方 Wacom 安装包和 OTD 的“接管 Wacom”
+// 都会把各自实现写到 System32；程序不复制、不改名、不私自带一份 DLL。
+// 用文件大小区分包布局：官方 Wacom 约 2.3MB，OTD shim 约 200KB。
 var (
-	wintabDLL  = syscall.NewLazyDLL("wintab32.dll")
-	pWTOpen    = wintabDLL.NewProc("WTOpenW")
-	pWTClose   = wintabDLL.NewProc("WTClose")
-	pWTPacket  = wintabDLL.NewProc("WTPacket")
-	pWTInfoW   = wintabDLL.NewProc("WTInfoW")
-	pWTOverlap = wintabDLL.NewProc("WTOverlap")
+	wintabDLLPath   = systemWintabPath()
+	wintabDLL       = syscall.NewLazyDLL(wintabDLLPath)
+	wintabBackend   = wintabBackendForDLL(wintabDLLPath)
+	wintabSelection = wintabSelectionNote()
+	wintabConflict  = wintabConflictNow()
+	pWTOpen         = wintabDLL.NewProc("WTOpenW")
+	pWTClose        = wintabDLL.NewProc("WTClose")
+	pWTPacket       = wintabDLL.NewProc("WTPacket")
+	pWTPacketsGet   = wintabDLL.NewProc("WTPacketsGet")
+	pWTInfoW        = wintabDLL.NewProc("WTInfoW")
+	pWTOverlap      = wintabDLL.NewProc("WTOverlap")
 )
+
+var (
+	advapi32            = syscall.NewLazyDLL("advapi32.dll")
+	pOpenSCManagerW     = advapi32.NewProc("OpenSCManagerW")
+	pOpenServiceW       = advapi32.NewProc("OpenServiceW")
+	pQueryServiceStatus = advapi32.NewProc("QueryServiceStatus")
+	pCloseServiceHandle = advapi32.NewProc("CloseServiceHandle")
+)
+
+// serviceStatus 对应 Windows SERVICE_STATUS。只关心中间两个字段：
+// CurrentState==4 表示服务正在运行，用来区分“官方 Wacom 是否真的接管着板子”。
+type serviceStatus struct {
+	ServiceType      uint32
+	CurrentState     uint32
+	ControlsAccepted uint32
+	Win32ExitCode    uint32
+	ServiceSpecific  uint32
+	Checkpoint       uint32
+	WaitHint         uint32
+}
+
+// wacomServiceRunning 查询 WTabletServicePro 的当前状态。
+// 返回 ok=false 表示查询本身失败（例如权限不足），调用方应回退到进程检测，
+// 不能把“查不到”当成“没运行”。
+func wacomServiceRunning() (running bool, ok bool) {
+	const (
+		scManagerConnect   = 0x00000001
+		serviceQueryStatus = 0x00000004
+		serviceRunning     = 4
+	)
+	scm, _, _ := pOpenSCManagerW.Call(0, 0, scManagerConnect)
+	if scm == 0 {
+		return false, false
+	}
+	defer pCloseServiceHandle.Call(scm)
+	name, err := syscall.UTF16PtrFromString("WTabletServicePro")
+	if err != nil {
+		return false, false
+	}
+	svc, _, _ := pOpenServiceW.Call(scm, uintptr(unsafe.Pointer(name)), serviceQueryStatus)
+	if svc == 0 {
+		return false, false
+	}
+	defer pCloseServiceHandle.Call(svc)
+	var st serviceStatus
+	r, _, _ := pQueryServiceStatus.Call(svc, uintptr(unsafe.Pointer(&st)))
+	if r == 0 {
+		return false, false
+	}
+	return st.CurrentState == serviceRunning, true
+}
+
+// otdProcessRunning 用 Toolhelp 枚举进程名。只认 OTD 主程序，不认 Helper：
+// Helper 是常驻特权服务，官方 Wacom 模式下也可能在运行，不能作为 OTD 模式依据。
+func otdProcessRunning() bool {
+	const th32csSnapProcess = 0x00000002
+	k32 := syscall.NewLazyDLL("kernel32.dll")
+	snap := k32.NewProc("CreateToolhelp32Snapshot")
+	first := k32.NewProc("Process32FirstW")
+	next := k32.NewProc("Process32NextW")
+	closeHandle := k32.NewProc("CloseHandle")
+
+	type processEntry32 struct {
+		Size            uint32
+		CntUsage        uint32
+		ProcessID       uint32
+		DefaultHeapID   uintptr
+		ModuleID        uint32
+		Threads         uint32
+		ParentProcessID uint32
+		PriClassBase    int32
+		Flags           uint32
+		ExeFile         [260]uint16
+	}
+	h, _, _ := snap.Call(th32csSnapProcess, 0)
+	if h == 0 || h == ^uintptr(0) {
+		return false
+	}
+	defer closeHandle.Call(h)
+	var pe processEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	r, _, _ := first.Call(h, uintptr(unsafe.Pointer(&pe)))
+	for r != 0 {
+		name := strings.ToLower(syscall.UTF16ToString(pe.ExeFile[:]))
+		if name == "opentabletdriver.slim.exe" {
+			return true
+		}
+		r, _, _ = next.Call(h, uintptr(unsafe.Pointer(&pe)))
+	}
+	return false
+}
+
+// systemWintabPath 返回当前系统安装的 Wintab32.dll。
+// 不读应用目录、不复制，也不接受自定义 DLL 路径——所有软件看到的必须是同一份。
+func systemWintabPath() string {
+	root := os.Getenv("SystemRoot")
+	if root == "" {
+		root = `C:\Windows`
+	}
+	p := filepath.Join(root, "System32", "Wintab32.dll")
+	if fileExists(p) {
+		return p
+	}
+	return "wintab32.dll"
+}
+
+func fileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// wintabBackendForDLL 只根据当前系统 DLL 的大小判断包布局：
+// 官方 Wacom 的 Wintab32.dll 约 2.3MB，OTD 的 shim 约 200KB。
+// 这不是选择实现，而是决定如何解释同一个标准 Wintab API 写出的包。
+func wintabBackendForDLL(path string) string {
+	if st, err := os.Stat(path); err == nil && st.Size() < 1<<20 {
+		return "otd"
+	}
+	return "wacom"
+}
+
+func wintabConflictNow() bool {
+	return otdProcessRunning() && func() bool {
+		r, ok := wacomServiceRunning()
+		return ok && r
+	}()
+}
+
+// wintabSelectionNote 只描述当前系统 DLL 由谁提供，不再做“选 DLL”的动作。
+func wintabSelectionNote() string {
+	if wintabConflictNow() {
+		return "冲突：OTD 与 Wacom 服务同时在运行；请只保留一个驱动"
+	}
+	if otdProcessRunning() {
+		return "系统 Wintab32.dll（OTD 运行中）"
+	}
+	if r, ok := wacomServiceRunning(); ok && r {
+		return "系统 Wintab32.dll（官方 Wacom 服务运行中）"
+	}
+	return "系统 Wintab32.dll（当前系统安装）"
+}
 
 const (
 	wtiDevices = 100
@@ -372,7 +529,18 @@ func wtOpen(hwnd uintptr) (uintptr, uint32, wtContextInfo) {
 	var candidates []string
 	bestScore := -1
 
-	for device := -1; device < n; device++ {
+	// 先试逐设备上下文，最后才退回系统上下文。
+	// 某些 Wacom 驱动（尤其是原厂驱动）能打开系统上下文、PktData 也有压力位，
+	// 但系统上下文是空桩，整笔一个包都不发；逐设备 0 才是真正出包的上下文。
+	// 旧顺序把 -1 放在最前面，一拿到“有压力位”的系统上下文就 break，
+	// 日志表现就是 Tried=[-1]、设备0 有名字却 0 包。
+	deviceOrder := make([]int, 0, n+1)
+	for device := 0; device < n; device++ {
+		deviceOrder = append(deviceOrder, device)
+	}
+	deviceOrder = append(deviceOrder, -1)
+
+	for _, device := range deviceOrder {
 		info.Tried = append(info.Tried, device)
 
 		// 请求压力位 + 坐标 + 按键；不请求倾斜/方向字段。
@@ -545,6 +713,8 @@ type wtRawPacket struct {
 	X        int32
 	Y        int32
 	Pressure uint32
+	Down     bool
+	Near     bool
 	Valid    bool
 }
 
@@ -552,17 +722,23 @@ type wtRawPacket struct {
 // 缓冲区给足 256 字节：部分驱动会按完整 PACKET 结构写入，忽略 lcPktData 的裁剪，
 // 只按 20 字节接收会被写穿栈，表现为消息循环卡死。
 func wtDecodePacket(buf *byte) wtRawPacket {
-	pkt := (*wtPacket)(unsafe.Pointer(buf))
 	raw := wtRawPacket{}
 	raw.Words = *(*[16]uint32)(unsafe.Pointer(buf))
-	raw.Status = pkt.Status
-	raw.Buttons = pkt.Buttons
-	raw.X = pkt.X
-	raw.Y = pkt.Y
-	// 实测 Wacom 驱动的私有包：w7 是笔尖接触位，w11 才是压力（0..32767，悬停为 0）。
-	// w4 恒 13696 是笔尖到板的距离，不是压力。
-	raw.Pressure = raw.Words[11]
-	raw.Valid = true
+	raw.Status = raw.Words[0]
+	// 官方 Wacom 和 OTD 都按 lcPktData 的位顺序写紧凑包，不是完整 PACKET 结构：
+	//   w0 status, w1 time, w2 cursor, w3 buttons, w4 X, w5 Y, w6 pressure。
+	// 实测原厂包：w0=0 w1=time w2=cursor(1) w3=buttons(1) w4=X w5=Y w6=pressure；
+	// w7 之后全 0。之前把 w11 当压力、w7 低位当笔尖接触，才会出现“有包但永远没压力”。
+	raw.Buttons = raw.Words[3]
+	raw.X = int32(raw.Words[4])
+	raw.Y = int32(raw.Words[5])
+	raw.Pressure = raw.Words[6]
+	// pkButtons 最低位是笔尖接触；pkStatus 的 TPS_PROXIMITY 位为 1
+	// 才表示离开感应区，所以 0 才是在范围内。
+	raw.Down = raw.Buttons&1 != 0
+	raw.Near = raw.Status&1 == 0
+	raw.Valid = raw.Words[0] != 0 || raw.Words[1] != 0 || raw.X != 0 || raw.Y != 0 ||
+		raw.Buttons != 0 || raw.Pressure != 0
 	return raw
 }
 
@@ -580,6 +756,21 @@ func wtLatestPacket(ctx uintptr) wtRawPacket {
 	return wtDecodePacket(&buf[0])
 }
 
+// wtPacketsGet 是 WTPacketsGet 的封装。官方 Wacom 驱动在“没有 WT 消息”
+// 或 serial=0 时，WTPacket(0) 可能返回 TRUE 却写出一包全零；WTPacketsGet
+// 才是按队列取最新有效包的标准入口。
+func wtPacketsGet(ctx uintptr) wtRawPacket {
+	if ctx == 0 {
+		return wtRawPacket{}
+	}
+	var buf [256]byte
+	n, _, _ := pWTPacketsGet.Call(ctx, 1, uintptr(unsafe.Pointer(&buf[0])))
+	if n == 0 {
+		return wtRawPacket{}
+	}
+	return wtDecodePacket(&buf[0])
+}
+
 // wtReadPacket 读 WinTab 包。每个 WT 消息对应驱动队列里的一个包，必须按消息
 // 自带的 serial 读那一个；先排空 4 包再只取最后一包会跳过中间的压力采样，
 // 起笔时压力从 0 直接跳到高值，看起来就是偶尔一次压力失控。
@@ -591,8 +782,14 @@ func wtReadPacket(ctx, serial uintptr) wtRawPacket {
 	if serial != 0 {
 		r, _, _ := pWTPacket.Call(ctx, serial, uintptr(unsafe.Pointer(&buf[0])))
 		if r != 0 {
-			return wtDecodePacket(&buf[0])
+			raw := wtDecodePacket(&buf[0])
+			if raw.Valid {
+				return raw
+			}
 		}
+	}
+	if raw := wtPacketsGet(ctx); raw.Valid {
+		return raw
 	}
 	r, _, _ := pWTPacket.Call(ctx, 0, uintptr(unsafe.Pointer(&buf[0])))
 	if r == 0 {
@@ -631,7 +828,89 @@ func (w *Window) wtFresh() bool {
 	return w.wtCtx != 0 && !w.wtAt.IsZero() && time.Since(w.wtAt) < 250*time.Millisecond
 }
 
-// WinTabReady 报告是否成功打开了 WinTab 上下文（供 --probe 诊断）。
+// wintabPoint 把 WinTab 包的原始 X/Y 映射到覆盖层坐标。
+// 这是“所有软件都能读到”的标准 Wintab 位置，不是从 WM_MOUSE 抄来的光标位置。
+func (w *Window) wintabPoint(raw wtRawPacket) (float64, float64, bool) {
+	info := w.wtInfo
+	extX, extY := info.OutExtX, info.OutExtY
+	if extX == 0 {
+		extX = info.InExtX
+	}
+	if extY == 0 {
+		extY = info.InExtY
+	}
+	if extX <= 0 || extY <= 0 || w.vw <= 0 || w.vh <= 0 {
+		return 0, 0, false
+	}
+	x := float64(raw.X-info.OutOrgX) / float64(extX) * float64(w.vw)
+	// Wintab 的 Y 原点在数位板左下角、向上为正；覆盖层坐标原点在左上角。
+	// 直接把 raw.Y 当屏幕 Y 会让整块画布上下翻转，必须从输出范围顶端反算。
+	y := float64(info.OutOrgY+extY-raw.Y) / float64(extY) * float64(w.vh)
+	if x < 0 || y < 0 || x > float64(w.vw) || y > float64(w.vh) {
+		return 0, 0, false
+	}
+	return x, y, true
+}
+
+// handleWintabStroke 在纯 Wintab 模式下直接用 WTPacket 的坐标和压力落笔。
+// 不能等 WM_MOUSE：Wacom 的 Windows Ink 关闭时，驱动可能只给 Wintab 包，
+// 光标/鼠标消息并不保证存在，之前“笔不动”就是坐标还在等鼠标导致的。
+func (w *Window) handleWintabStroke(raw wtRawPacket, pressure float64, down, near bool) {
+	if inputMode.Name != "wintab" || w.app == nil || w.wtCtx == 0 {
+		return
+	}
+	if !down {
+		if !w.wtStrokeOn {
+			return
+		}
+		x, y, ok := w.wintabPoint(raw)
+		if !ok {
+			x, y = w.wtLastX, w.wtLastY
+		}
+		w.app.PointerUp(core.Pt{X: x, Y: y}, 0, true)
+		w.wtStrokeOn = false
+		w.strokeOn = false
+		w.penStrokeActive = false
+		w.mouseDown = false
+		w.dragging = false
+		w.endPenStroke("")
+		pReleaseCapture.Call()
+		w.refresh()
+		return
+	}
+	x, y, ok := w.wintabPoint(raw)
+	if !ok {
+		return
+	}
+	w.wtLastX, w.wtLastY = x, y
+	if !w.wtStrokeOn {
+		w.wtStrokeOn = true
+		w.dragging = true
+		w.strokeOn = true
+		w.penStrokeActive = true
+		w.penContactAt = time.Now()
+		first := firstDabPressure(true, wmPointerDown, pressure)
+		w.beginPenStroke(penStrokeStart{
+			path:       "WT",
+			kind:       "笔（WinTab 坐标+压力）",
+			via:        "WTPacket X/Y + 压力轴",
+			pen:        true,
+			wtNear:     near,
+			wtDown:     down,
+			wtPressure: pressure,
+			x:          x,
+			y:          y,
+		}, first, "WT")
+		pSetCapture.Call(w.hwnd)
+		w.app.PointerDown(core.Pt{X: x, Y: y}, first, true)
+		w.refresh()
+		return
+	}
+	w.notePenStroke(pressure, "WT", x, y)
+	w.app.PointerMove(core.Pt{X: x, Y: y}, pressure, true)
+	w.refreshMove()
+}
+
 func (w *Window) WinTabReady() bool { return w.wtCtx != 0 }
 
 // WinTabHandle 返回 WinTab 上下文句柄。
@@ -642,6 +921,19 @@ func (w *Window) WinTabMsg() uint32 { return w.wtMsg }
 
 // WinTabPackets 返回已收到的 WinTab 包数量（诊断用）。
 func (w *Window) WinTabPackets() int { return w.wtLogs }
+
+// WinTabPressure 返回最近一个 WinTab 包归一化后的压力（诊断用）。
+func (w *Window) WinTabPressure() float64 { return w.wtPressure }
+
+// WinTabDLLPath 返回当前实际选择的 Wintab DLL。OTD 与官方 Wacom 驱动
+// 共用 DLL 名，诊断时必须把“加载了哪一个”写出来。
+func WinTabDLLPath() string { return wintabDLLPath }
+
+// WinTabSelection 返回自动/强制选择的原因，诊断日志用。
+func WinTabSelection() string { return wintabSelection }
+
+// WinTabConflict 表示检测到 OTD 与 Wacom 服务同时运行。
+func WinTabConflict() bool { return wintabConflict }
 
 // WinTabDevice 返回数字化仪名字（诊断用）。
 func WinTabDevice() string { return wtDeviceName() }
